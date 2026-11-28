@@ -1,0 +1,87 @@
+import { connection } from "next/server";
+import { detailMessage, upstreamCall } from "@/lib/automatia";
+
+export const maxDuration = 300;
+
+const UPSTREAM_TIMEOUT_MS = 150_000;
+
+export async function GET() {
+  await connection();
+  return forward("/health");
+}
+
+export async function POST(request: Request) {
+  await connection();
+  let input: unknown;
+  try {
+    input = await request.json();
+  } catch {
+    return Response.json({ error: "Send the request as JSON." }, { status: 400, headers: { "cache-control": "no-store" } });
+  }
+  const call = upstreamCall(input);
+  if ("error" in call) return Response.json({ error: call.error }, { status: 400, headers: { "cache-control": "no-store" } });
+  return forward(call.path, call.body);
+}
+
+async function forward(path: string, body?: Record<string, unknown>) {
+  const base = configuredBase();
+  if (!base) return Response.json({ error: "The planner is not configured." }, { status: 503, headers: { "cache-control": "no-store" } });
+  const headers = new Headers({ accept: "application/json" });
+  if (body) headers.set("content-type", "application/json");
+  const key = process.env.AUTOMATIA_API_KEY?.trim();
+  if (key) headers.set("X-API-Key", key);
+  try {
+    const response = await fetch(new URL(path, base), {
+      method: body ? "POST" : "GET",
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+      cache: "no-store",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+    const text = await response.text();
+    const data: unknown = text ? parseJson(text) : {};
+    if (!response.ok) {
+      const error = detailMessage(data) || fallbackError(response.status);
+      return Response.json({ error }, { status: passStatus(response.status), headers: { "cache-control": "no-store" } });
+    }
+    return Response.json(data, { headers: { "cache-control": "no-store" } });
+  } catch (error) {
+    const timeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    const message = timeout ? "The planner took too long. Try again." : "The planner could not be reached. Try again.";
+    return Response.json({ error: message }, { status: timeout ? 504 : 502, headers: { "cache-control": "no-store" } });
+  }
+}
+
+function configuredBase(): URL | null {
+  const raw = process.env.AUTOMATIA_API_URL?.trim();
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    return new URL(url.origin);
+  } catch {
+    return null;
+  }
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return {};
+  }
+}
+
+function passStatus(status: number): number {
+  if (status === 401 || status === 404 || status === 409 || status === 422) return status;
+  if (status >= 500) return 502;
+  return status >= 400 ? status : 502;
+}
+
+function fallbackError(status: number): string {
+  if (status === 401) return "The planner needs an API key.";
+  if (status === 404) return "That preview expired. Plan it again.";
+  if (status === 409) return "That suggestion is no longer waiting.";
+  if (status >= 500) return "The planner had a problem. Try again.";
+  return "The planner could not build that. Try again.";
+}
