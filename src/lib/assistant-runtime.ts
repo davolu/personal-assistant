@@ -51,7 +51,12 @@ function mcpProviders(): ToolProvider[] {
 
 export function buildAssistant() {
   const store = createPrismaAssistantStore(prisma);
-  const connectApp = (userId: string, app: string) => startConnectLink(userId, app);
+  const connectApp = async (userId: string, app: string) => {
+    const result = await startConnectLink(userId, app);
+    if ("url" in result) return result;
+    if ("error" in result) return result;
+    return { error: "This app needs an API key." };
+  };
   const routines = {
     async create(userId: string, input: { name: string; cadence: string; prompt: string; sendsApproved: boolean }) {
       const next = nextRunAt(input.cadence, new Date());

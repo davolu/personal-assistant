@@ -372,9 +372,15 @@ export function planNote(plan: Plan): string | null {
   return null;
 }
 
-export type AppConnectionStatus = "connected" | "needed" | "unavailable" | "pending" | "signedout";
+export type AppConnectionStatus = "connected" | "needed" | "unavailable" | "pending" | "signedout" | "secret";
 
-export type AppConnection = { slug: string; name: string; status: AppConnectionStatus };
+export type AppConnection = {
+  slug: string;
+  name: string;
+  status: AppConnectionStatus;
+  fields?: { name: string; label: string }[];
+  alternatives?: { slug: string; name: string }[];
+};
 
 export type FieldAsk = {
   stepId: string;
@@ -413,7 +419,7 @@ export type ChatLogEntry =
 export type ChatFrame =
   | { type: "user"; text: string; small?: boolean }
   | { type: "assistant"; text: string }
-  | { type: "connect"; name: string; slug: string; logo?: string | null; status: AppConnectionStatus }
+  | { type: "connect"; name: string; slug: string; logo?: string | null; status: AppConnectionStatus; fields?: { name: string; label: string }[]; alternatives?: { slug: string; name: string }[] }
   | { type: "question"; key: string; question: UiQuestion; locked: boolean }
   | { type: "change"; text: string }
   | { type: "action" }
@@ -978,14 +984,14 @@ function connectFrameForQuestion(plan: Plan, question: UiQuestion, connections?:
   if (!app) return null;
   const link = connectionFor(connections, app);
   if (!link || link.status === "connected") return null;
-  return { type: "connect", name: app.name, slug: app.slug, logo: app.logo, status: link.status };
+  return { type: "connect", name: app.name, slug: app.slug, logo: app.logo, status: link.status, fields: link.fields, alternatives: link.alternatives };
 }
 
 function connectFrameForRun(plan: Plan, connections?: AppConnection[]): Extract<ChatFrame, { type: "connect" }> | null {
   if (!connections?.length) return null;
   for (const app of planApps(plan)) {
     const link = connectionFor(connections, app);
-    if (link && link.status !== "connected") return { type: "connect", name: app.name, slug: app.slug, logo: app.logo, status: link.status };
+    if (link && link.status !== "connected") return { type: "connect", name: app.name, slug: app.slug, logo: app.logo, status: link.status, fields: link.fields, alternatives: link.alternatives };
   }
   return null;
 }

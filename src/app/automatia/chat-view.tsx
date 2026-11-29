@@ -93,6 +93,7 @@ export function ChatView({
   onAcceptOffer,
   onCancelOffer,
   onConnect,
+  onSecret,
   onGap,
   onFix,
   onAgain,
@@ -121,6 +122,7 @@ export function ChatView({
   onAcceptOffer: () => void;
   onCancelOffer: () => void;
   onConnect: (app: PlanApp) => void;
+  onSecret: (app: PlanApp, values: Record<string, string>) => void;
   onGap: (value: string, display: string) => void;
   onFix: (value: string, display: string) => void;
   onAgain: () => void;
@@ -206,7 +208,7 @@ export function ChatView({
             );
           }
           if (frame.type === "connect") {
-            return <ConnectBubble key={`connect-${frame.slug}`} app={{ slug: frame.slug, name: frame.name, logo: frame.logo ?? null }} status={frame.status} disabled={loading} onConnect={onConnect} />;
+            return <ConnectBubble key={`connect-${frame.slug}`} app={{ slug: frame.slug, name: frame.name, logo: frame.logo ?? null }} status={frame.status} fields={frame.fields} alternatives={frame.alternatives} disabled={loading} onConnect={onConnect} onSecret={onSecret} />;
           }
           if (frame.type === "question") {
             return <QuestionBubble key={frame.key} question={frame.question} plan={plan} disabled={loading} onAnswer={onAnswer} />;
@@ -561,7 +563,24 @@ function Speech({ text }: { text: string }) {
   return <p className={`chat-rise rounded-3xl rounded-bl-md bg-panel px-4 py-3 text-sm font-medium leading-relaxed shadow-[var(--shadow-card)] ring-1 ring-line ${BUBBLE}`}>{text}</p>;
 }
 
-function ConnectBubble({ app, status, disabled, onConnect }: { app: PlanApp; status: "needed" | "unavailable" | "pending" | "signedout" | "connected"; disabled: boolean; onConnect: (app: PlanApp) => void }) {
+function ConnectBubble({
+  app,
+  status,
+  fields,
+  alternatives,
+  disabled,
+  onConnect,
+  onSecret,
+}: {
+  app: PlanApp;
+  status: "needed" | "unavailable" | "pending" | "signedout" | "connected" | "secret";
+  fields?: { name: string; label: string }[];
+  alternatives?: { slug: string; name: string }[];
+  disabled: boolean;
+  onConnect: (app: PlanApp) => void;
+  onSecret: (app: PlanApp, values: Record<string, string>) => void;
+}) {
+  if (status === "secret") return <SecretConnect app={app} fields={fields ?? []} disabled={disabled} onSecret={onSecret} />;
   const text = status === "unavailable" ? unavailableLine(app.name) : status === "signedout" ? signedOutLine(app.name) : status === "pending" ? `Opening ${app.name} so you can connect it.` : connectLine(app.name);
   return (
     <div data-connect-app={app.slug} className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
@@ -572,6 +591,15 @@ function ConnectBubble({ app, status, disabled, onConnect }: { app: PlanApp; sta
           Sign in
         </a>
       )}
+      {status === "unavailable" && alternatives && alternatives.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {alternatives.map((item) => (
+            <button key={item.slug} type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => onConnect({ slug: item.slug, name: item.name, logo: null })}>
+              {item.name}
+            </button>
+          ))}
+        </div>
+      )}
       {status !== "unavailable" && status !== "signedout" && (
         <button type="button" className="inline-flex min-h-11 items-center gap-2 self-start rounded-full bg-ink px-3 text-sm font-semibold text-ground disabled:opacity-60" disabled={disabled || status === "pending"} onClick={() => onConnect(app)}>
           <AppIcon name={app.name} logo={app.logo} small />
@@ -579,6 +607,42 @@ function ConnectBubble({ app, status, disabled, onConnect }: { app: PlanApp; sta
         </button>
       )}
     </div>
+  );
+}
+
+function SecretConnect({ app, fields, disabled, onSecret }: { app: PlanApp; fields: { name: string; label: string }[]; disabled: boolean; onSecret: (app: PlanApp, values: Record<string, string>) => void }) {
+  const [values, setValues] = useState<Record<string, string>>({});
+  const ready = fields.every((field) => values[field.name]?.trim());
+  return (
+    <form
+      data-connect-app={app.slug}
+      className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!ready) return;
+        onSecret(app, values);
+        setValues({});
+      }}
+    >
+      <Speech text={fields.length > 1 ? `Paste the details for ${app.name}.` : `Paste your ${app.name} API key.`} />
+      {fields.map((field) => (
+        <input
+          key={field.name}
+          type="password"
+          autoComplete="off"
+          aria-label={field.label}
+          placeholder={field.label}
+          value={values[field.name] ?? ""}
+          disabled={disabled}
+          onChange={(event) => setValues((current) => ({ ...current, [field.name]: event.target.value }))}
+          className="min-h-11 w-full rounded-full border border-line bg-panel px-4 text-base outline-none focus-visible:border-ink"
+        />
+      ))}
+      <button type="submit" className="inline-flex min-h-11 items-center gap-2 self-start rounded-full bg-ink px-3 text-sm font-semibold text-ground disabled:opacity-60" disabled={disabled || !ready}>
+        <AppIcon name={app.name} logo={app.logo} small />
+        Connect {app.name}
+      </button>
+    </form>
   );
 }
 
