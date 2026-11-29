@@ -21,6 +21,7 @@ import {
   planNote,
   planningLine,
   prefersSuggest,
+  publicPlannerError,
   runViews,
   sessionExpired,
   stepTitle,
@@ -115,10 +116,21 @@ export function AutomatiaClient() {
       updated = [...updated, { id: nextId("change"), type: "change", text: change }];
     }
     const active = activeQuestion(next);
-    if (active && !updated.some((entry) => entry.type === "question" && entry.question.id === active.id)) {
-      updated = [...updated, { id: active.id, type: "question", question: active }];
-    }
+    const open = active ? updated.some((entry) => entry.type === "question" && entry.question.id === active.id && (entry.state ?? "open") !== "answered") : false;
+    if (active && !open) updated = [...updated, { id: nextId("q"), type: "question", question: active, state: "open" }];
     return updated;
+  }
+
+  function markAnswered(entries: ChatLogEntry[], questionId: string): ChatLogEntry[] {
+    const next = [...entries];
+    for (let index = next.length - 1; index >= 0; index -= 1) {
+      const entry = next[index];
+      if (entry?.type === "question" && entry.question.id === questionId && (entry.state ?? "open") !== "answered") {
+        next[index] = { ...entry, state: "answered" };
+        break;
+      }
+    }
+    return next;
   }
 
   function pushNote(kind: "error" | "note", message: string) {
@@ -146,7 +158,7 @@ export function AutomatiaClient() {
     if (generation.current !== token) return;
     setWaitKind(null);
     if (!result.ok) {
-      const message = readableError(result.data, "The planner could not build that. Try again.");
+      const message = publicPlannerError(result.data, "The planner could not build that. Try again.");
       pushNote("error", message);
       setPhase({ name: "error", message });
       return;
@@ -199,7 +211,7 @@ export function AutomatiaClient() {
         expireSession(plan);
         return;
       }
-      pushNote("error", readableError(result.data, "Could not change the plan. Try again."));
+      pushNote("error", publicPlannerError(result.data, "Could not change the plan. Try again."));
       return;
     }
     const parsed = asPlan(result.data);
@@ -210,11 +222,12 @@ export function AutomatiaClient() {
     adoptPlan(parsed, requestText);
   }
 
-  async function submitAnswer(question: UiQuestion, value: string | number | boolean, display: string) {
+  async function submitAnswer(question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) {
     if (!plan?.session_id || busy) return;
     const token = ++generation.current;
     const requestText = request;
-    setLog((entries) => [...entries, { id: nextId("user"), type: "user", text: display, small: true }]);
+    const shown = typeof value === "string" ? value : display;
+    setLog((entries) => [...markAnswered(entries, question.id), { id: nextId("user"), type: "user", text: shown, small: true }]);
     setActionBusy(true);
     setBusyStarted(Date.now());
     setWaitKind("update");
@@ -224,7 +237,7 @@ export function AutomatiaClient() {
       setWaitKind(null);
       return;
     }
-    finishMutation(result, plan, requestText, "Could not save that answer. Try again.");
+    finishMutation(result, plan, requestText, "Could not save that answer. Try again.", question);
   }
 
   async function submitOptional(stepId: string, field: string, value: string | number | boolean) {
@@ -243,7 +256,7 @@ export function AutomatiaClient() {
     finishMutation(result, plan, requestText, "Could not update that option. Try again.");
   }
 
-  function finishMutation(result: CallResult, current: Plan, requestText: string, fallback: string) {
+  function finishMutation(result: CallResult, current: Plan, requestText: string, fallback: string, reask?: UiQuestion) {
     setActionBusy(false);
     setWaitKind(null);
     if (!result.ok) {
@@ -251,7 +264,12 @@ export function AutomatiaClient() {
         expireSession(current);
         return;
       }
-      pushNote("error", readableError(result.data, fallback));
+      const message = publicPlannerError(result.data, fallback);
+      setLog((entries) => {
+        const withError = [...entries, { id: nextId("error"), type: "error" as const, text: message }];
+        if (!reask) return withError;
+        return [...withError, { id: nextId("q"), type: "question" as const, question: reask, state: "open" as const }];
+      });
       return;
     }
     const parsed = asPlan(result.data);
@@ -283,7 +301,7 @@ export function AutomatiaClient() {
         expireSession(current);
         return;
       }
-      pushNote("error", readableError(result.data, "The sample run did not finish. Try again."));
+      pushNote("error", publicPlannerError(result.data, "The sample run did not finish. Try again."));
       return;
     }
     const parsed = asPlan(result.data);
@@ -423,7 +441,7 @@ export function AutomatiaClient() {
       setPhase({ name: "ready", plan, request, editing, notice });
     };
     if (!result.ok) {
-      keep(readableError(result.data, "Could not update the suggestion."));
+      keep(publicPlannerError(result.data, "Could not update the suggestion."));
       return;
     }
     if (typeof result.data === "string") {

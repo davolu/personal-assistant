@@ -4,7 +4,10 @@ import { test } from "node:test";
 import { appBarTitle, isAppPath } from "../components/app-routes";
 import {
   activeQuestion,
+  answerParts,
   answerDisplay,
+  insertToken,
+  publicPlannerError,
   approvalLabel,
   asPlan,
   asSwapList,
@@ -234,4 +237,37 @@ test("ui pieces drive one question, plain labels, and the chat order", () => {
   assert.equal(runViews(done)[0]?.app, "Gmail");
   const after = chatFrames([{ id: "u1", type: "user", text: "Invoice" }, { id: "r1", type: "run", results: runViews(done) }], done, true);
   assert.deepEqual(after.map((frame) => frame.type), ["user", "summary", "trigger", "action", "run", "typing"]);
+
+  const retried = chatFrames(
+    [
+      { id: "u1", type: "user", text: "Invoice" },
+      { id: "q1", type: "question", question: activeQuestion(plan)!, state: "answered" },
+      { id: "a1", type: "user", text: "{trigger.body} {\"name\": \"{trigger.subject}\"}", small: true },
+      { id: "e1", type: "error", text: "Say that in a short sentence. You don't need a special format." },
+      { id: "q2", type: "question", question: activeQuestion(plan)!, state: "open" },
+    ],
+    plan,
+    false,
+  );
+  assert.deepEqual(retried.map((frame) => frame.type), ["user", "summary", "trigger", "question", "user", "error", "question"]);
+  const asked = retried.filter((frame) => frame.type === "question");
+  assert.equal(asked[0]?.type === "question" && asked[0].locked, true);
+  assert.equal(asked[1]?.type === "question" && asked[1].locked, false);
+});
+
+test("variable pills keep their spacing and object fields stay plain", () => {
+  const placed = insertToken('{"name":"{trigger.subject}"}', 0, 0, "{trigger.body}");
+  assert.equal(placed.value, '{trigger.body} {"name":"{trigger.subject}"}');
+  assert.equal(placed.caret, "{trigger.body} ".length);
+  const objectAnswer = upstreamCall({ action: "answer", session_id: "abc", step_id: "s3", field: "data", value: { name: "Review {trigger.subject}" } });
+  assert.deepEqual(objectAnswer, { path: "/answer", body: { session_id: "abc", step_id: "s3", field: "data", value: { name: "Review {trigger.subject}" }, include_schema: false } });
+  assert.equal(publicPlannerError({ detail: "data needs a JSON object, e.g. {\"name\": \"...\"}" }, "Try again."), "Say that in a short sentence. You don't need a special format.");
+  assert.equal(publicPlannerError({ error_text: "Tell me the task name.", detail: "data needs a JSON object" }, "Try again."), "Tell me the task name.");
+  const objectPlan = asPlan({
+    steps: [{ id: "s3", depends_on: [], args: {}, missing: ["data"] }],
+    ui: [{ type: "question", id: "s3.data", step_id: "s3", field: "data", kind: "text_with_variables", format: "json", label: "What are the task details?", active: true, suggestion: "{\"name\": \"{trigger.subject}\"}", subfields: [{ field: "name", label: "Task name", kind: "text", suggestion: "Review {trigger.subject}" }] }],
+  });
+  assert.equal(questionPrefill(objectPlan!.ui.find((piece) => piece.type === "question") as never), "");
+  const parts = answerParts("{trigger.body} {trigger.subject}", objectPlan!);
+  assert.deepEqual(parts.flatMap((part) => (part.type === "pill" ? [part.label] : part.text.trim() ? [part.text.trim()] : [])), ["from an earlier step", "from an earlier step"]);
 });

@@ -97,6 +97,16 @@ export type UiQuestion = {
   current?: unknown;
   active: boolean;
   picker_note?: string | null;
+  format?: string | null;
+  subfields: UiSubfield[];
+};
+
+export type UiSubfield = {
+  field: string;
+  label: string;
+  kind: string;
+  required?: boolean;
+  suggestion?: string | null;
 };
 
 export type UiOptionalField = {
@@ -356,7 +366,7 @@ export function planNote(plan: Plan): string | null {
 
 export type ChatLogEntry =
   | { id: string; type: "user"; text: string; small?: boolean }
-  | { id: string; type: "question"; question: UiQuestion }
+  | { id: string; type: "question"; question: UiQuestion; state?: "open" | "answered" }
   | { id: string; type: "change"; text: string }
   | { id: string; type: "error"; text: string }
   | { id: string; type: "note"; text: string }
@@ -366,7 +376,7 @@ export type ChatFrame =
   | { type: "user"; text: string; small?: boolean }
   | { type: "summary" }
   | { type: "trigger" }
-  | { type: "question"; question: UiQuestion; locked: boolean }
+  | { type: "question"; key: string; question: UiQuestion; locked: boolean }
   | { type: "change"; text: string }
   | { type: "action" }
   | { type: "run"; results: RunView[] }
@@ -453,11 +463,21 @@ export function planVariables(plan: Plan): UiVariable[] {
   return variables;
 }
 
+export function isObjectQuestion(question: UiQuestion): boolean {
+  return question.kind === "object" || question.format === "json" || question.subfields.length > 0;
+}
+
 export function questionPrefill(question: UiQuestion): string {
-  if (question.kind === "boolean" || question.kind === "choice" || question.kind === "number" || question.kind === "date") return "";
-  if (typeof question.suggestion === "string" && question.suggestion.trim()) return question.suggestion;
-  if (typeof question.current === "string" && question.current.trim()) return question.current;
+  if (question.kind === "boolean" || question.kind === "choice" || question.kind === "number" || question.kind === "date" || isObjectQuestion(question)) return "";
+  if (typeof question.suggestion === "string" && question.suggestion.trim() && !looksLikeJson(question.suggestion)) return question.suggestion;
+  if (typeof question.current === "string" && question.current.trim() && !looksLikeJson(question.current)) return question.current;
   return "";
+}
+
+export function plainSuggestion(question: UiQuestion): string {
+  const suggestion = question.suggestion?.trim() ?? "";
+  if (!suggestion || looksLikeJson(suggestion)) return "";
+  return suggestion;
 }
 
 export function publicHelp(help: string | null | undefined): string | null {
@@ -475,6 +495,10 @@ export function friendlyBindings(text: string, plan: Plan): string {
   });
 }
 
+export type AnswerPart = { type: "text"; text: string } | { type: "pill"; label: string };
+
+const TOKEN_PATTERN = /\{\{\s*(trigger|s\d+)\.([A-Za-z0-9_]+)\s*\}\}|\{(trigger|s\d+)\.([A-Za-z0-9_]+)\}/g;
+
 export function answerDisplay(value: unknown, plan: Plan): string {
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
@@ -482,6 +506,40 @@ export function answerDisplay(value: unknown, plan: Plan): string {
   const friendly = friendlyBindings(value.trim(), plan);
   if (!friendly) return "Set";
   return friendly.length > 180 ? `${friendly.slice(0, 177)}…` : friendly;
+}
+
+export function answerParts(value: string, plan: Plan): AnswerPart[] {
+  const parts: AnswerPart[] = [];
+  const pattern = new RegExp(TOKEN_PATTERN.source, "g");
+  let cursor = 0;
+  for (const match of value.matchAll(pattern)) {
+    const index = match.index ?? 0;
+    if (index > cursor) parts.push({ type: "text", text: value.slice(cursor, index) });
+    const step = match[1] || match[3] || "";
+    const field = match[2] || match[4] || "";
+    parts.push({ type: "pill", label: variableLabel(plan, step, field) || "from an earlier step" });
+    cursor = index + match[0].length;
+  }
+  if (cursor < value.length) parts.push({ type: "text", text: value.slice(cursor) });
+  return parts.length > 0 ? parts : [{ type: "text", text: value }];
+}
+
+export function insertToken(value: string, start: number, end: number, token: string): { value: string; caret: number } {
+  const before = value.slice(0, start);
+  const after = value.slice(end);
+  const lead = before.length > 0 && !/\s$/.test(before) ? " " : "";
+  const trail = after.length > 0 && !/^\s/.test(after) ? " " : "";
+  const next = `${before}${lead}${token}${trail}${after}`;
+  return { value: next, caret: before.length + lead.length + token.length + trail.length };
+}
+
+export function publicPlannerError(data: unknown, fallback: string): string {
+  const friendly = isRecord(data) && typeof data.error_text === "string" ? data.error_text.trim() : "";
+  const raw = friendly || detailMessage(data);
+  const text = raw.trim();
+  if (!text) return fallback;
+  if (/json object/i.test(text)) return "Say that in a short sentence. You don't need a special format.";
+  return text.length > 300 ? `${text.slice(0, 297)}…` : text;
 }
 
 export function displayDate(value: string): string {
@@ -552,6 +610,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
   const frames: ChatFrame[] = [];
   const runs: ChatFrame[] = [];
   const active = plan ? activeQuestion(plan) : null;
+  const lastOpenId = [...log].reverse().find((entry) => entry.type === "question" && (entry.state ?? "open") !== "answered")?.id;
   let placed = false;
   for (const entry of log) {
     if (entry.type === "run") {
@@ -567,7 +626,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
       continue;
     }
     if (entry.type === "question") {
-      frames.push({ type: "question", question: entry.question, locked: loading || !active || active.id !== entry.question.id });
+      frames.push({ type: "question", key: entry.id, question: entry.question, locked: entry.id !== lastOpenId });
       continue;
     }
     frames.push(entry);
@@ -681,7 +740,8 @@ function runCall(raw: Record<string, unknown>): UpstreamCall | { error: string }
   return { path: "/run", body: { session_id: sessionId } };
 }
 
-function answerValue(value: unknown): { ok: true; value: string | number | boolean } | { ok: false; error: string } {
+function answerValue(value: unknown): { ok: true; value: string | number | boolean | Record<string, string | number | boolean> } | { ok: false; error: string } {
+  if (isRecord(value)) return objectAnswer(value);
   if (typeof value === "boolean") return { ok: true, value };
   if (typeof value === "number" && Number.isFinite(value)) return { ok: true, value };
   if (typeof value === "string") {
@@ -691,6 +751,29 @@ function answerValue(value: unknown): { ok: true; value: string | number | boole
     return { ok: true, value: text };
   }
   return { ok: false, error: "Type an answer." };
+}
+
+function objectAnswer(value: Record<string, unknown>): { ok: true; value: Record<string, string | number | boolean> } | { ok: false; error: string } {
+  const clean: Record<string, string | number | boolean> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (!/^[A-Za-z0-9_.-]{1,80}$/.test(key)) return { ok: false, error: "Type an answer." };
+    if (typeof item === "string") {
+      const text = item.trim();
+      if (text) clean[key] = text;
+    } else if (typeof item === "boolean" || (typeof item === "number" && Number.isFinite(item))) {
+      clean[key] = item;
+    } else if (item !== null && item !== undefined && item !== "") {
+      return { ok: false, error: "Type an answer." };
+    }
+  }
+  if (Object.keys(clean).length === 0) return { ok: false, error: "Type an answer." };
+  return { ok: true, value: clean };
+}
+
+function looksLikeJson(value: string): boolean {
+  const text = value.trim();
+  if (text.startsWith("[") && text.endsWith("]")) return true;
+  return text.startsWith("{") && text.endsWith("}") && text.includes(":");
 }
 
 function workflowCall(raw: Record<string, unknown>): UpstreamCall | { error: string } {
@@ -875,7 +958,23 @@ function parseQuestion(raw: Record<string, unknown>): UiQuestion | null {
     current: raw.current,
     active: raw.active === true,
     picker_note: picker,
+    format: typeof raw.format === "string" ? raw.format : null,
+    subfields: parseSubfields(raw.subfields),
   };
+}
+
+function parseSubfields(value: unknown): UiSubfield[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isRecord).flatMap((field) => {
+    if (typeof field.field !== "string" || typeof field.label !== "string") return [];
+    return [{
+      field: field.field,
+      label: field.label,
+      kind: typeof field.kind === "string" ? field.kind : "text",
+      required: field.required === true,
+      suggestion: typeof field.suggestion === "string" ? field.suggestion : null,
+    }];
+  });
 }
 
 function parseOptional(raw: Record<string, unknown>): UiOptional | null {

@@ -1,5 +1,5 @@
 import { connection } from "next/server";
-import { detailMessage, upstreamCall } from "@/lib/automatia";
+import { publicPlannerError, upstreamCall } from "@/lib/automatia";
 
 export const maxDuration = 300;
 
@@ -41,8 +41,9 @@ async function forward(path: string, body?: Record<string, unknown>) {
     const text = await response.text();
     const data: unknown = text ? parseJson(text) : {};
     if (!response.ok) {
-      const error = detailMessage(data) || fallbackError(response.status);
-      return Response.json({ error }, { status: passStatus(response.status), headers: { "cache-control": "no-store" } });
+      const error = publicPlannerError(data, fallbackError(response.status));
+      const errorText = data && typeof data === "object" && "error_text" in data && typeof data.error_text === "string" ? data.error_text : undefined;
+      return Response.json({ error, error_text: errorText }, { status: passStatus(response.status), headers: { "cache-control": "no-store" } });
     }
     return Response.json(data, { headers: { "cache-control": "no-store" } });
   } catch (error) {
