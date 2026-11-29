@@ -197,11 +197,84 @@ export function askedForListener(text: string): boolean {
   return /\b(?:whenever|every time|when)\b/i.test(text);
 }
 
-export function askForField(field: string, app: string): string {
-  const noun = field.replace(/_id$/i, "").replace(/[_-]+/g, " ").trim() || "one";
-  if (isIdField(field)) return `Which ${noun} in ${app}?`;
-  if (CONTENT_FIELD.test(field)) return `What should I send?`;
+const SELF_NAME = /(^|_)(user_id|account_id|page_id|owner_id|profile_id|author_id|business_id|creator_id|me)$/i;
+
+/** The signed-in person's own account, page, or channel. Not a destination they pick, such as a chat channel. */
+export function isSelfField(field: string, description = ""): boolean {
+  const name = field.trim().toLowerCase();
+  if (SELF_NAME.test(name) || /(^|_)(owner|me)$/i.test(name)) return true;
+  const desc = description.toLowerCase();
+  const own = /\b(your|authenticated|current|connected|own)\b/.test(desc);
+  const noun = /\b(account|user|page|profile|channel)\b/.test(desc);
+  if (own && noun) return true;
+  if (/(^|_)channel_id$/i.test(name) && !/\b(conversation|chat|message|destination|target)\b/.test(desc)) return own || /\b(upload|publish|the channel)\b/.test(desc);
+  return false;
+}
+
+const SELF_TOOL = /(^|_)(GET_ME|WHOAMI|GET_USER_INFO|GET_CURRENT_USER|GET_MY_INFO|GET_PROFILE|GET_ACCOUNT|LIST_ACCOUNTS|LIST_PAGES|LIST_USERS)$/;
+
+/** A read tool that returns the connected user or their accounts. Matched by name, not by app. */
+export function chooseSelfTool(tools: ListedTool[]): ListedTool | null {
+  const eligible = tools.filter((tool) => {
+    if (!SELF_TOOL.test(tool.slug.toUpperCase())) return false;
+    const effect = classifyEffect(tool.slug);
+    if (effect === "write_internal" || effect === "external") return false;
+    return tool.required.every((name) => name === tool.queryArg);
+  });
+  const rank = (slug: string) => {
+    const name = slug.toUpperCase();
+    if (/GET_ME|WHOAMI|GET_CURRENT_USER|GET_MY_INFO/.test(name)) return 0;
+    if (/GET_USER_INFO|GET_PROFILE|GET_ACCOUNT/.test(name)) return 1;
+    if (/LIST_ACCOUNTS|LIST_PAGES|LIST_USERS/.test(name)) return 2;
+    return 3;
+  };
+  return eligible.sort((a, b) => rank(a.slug) - rank(b.slug) || a.slug.localeCompare(b.slug))[0] ?? null;
+}
+
+export function optionsFromAccount(account: unknown): { id: string; label: string }[] {
+  if (!isRecord(account)) return [];
+  const bags = [account.data, account.state, account.params, account.connectionParams].filter(isRecord);
+  const nested = bags.flatMap((bag) => (isRecord(bag.val) ? [bag.val] : []));
+  const records = [...bags, ...nested];
+  const found = records.flatMap((bag) => extractOptions(bag)).filter((option) => option.id && !option.id.startsWith("ca_"));
+  if (found.length) return found.slice(0, 8);
+  for (const bag of records) {
+    const id = firstText(bag, ["ig_user_id", "user_id", "account_id", "page_id", "channel_id", "id"]);
+    const label = firstText(bag, ["username", "name", "title", "label", "display_name"]);
+    if (id && label && id !== label && !id.startsWith("ca_")) return [{ id, label }];
+  }
+  return [];
+}
+
+export function fieldDescriptions(raw: unknown): Record<string, string> {
+  if (!isRecord(raw)) return {};
+  const fn = isRecord(raw.function) ? raw.function : null;
+  const input = raw.input_parameters ?? raw.inputParameters ?? fn?.parameters;
+  if (!isRecord(input) || !isRecord(input.properties)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(input.properties)) {
+    if (isRecord(value) && typeof value.description === "string" && value.description.trim()) out[key.toLowerCase()] = value.description.trim();
+  }
+  return out;
+}
+
+export function askForField(field: string, app: string, description = "", action = ""): string {
+  if (CONTENT_FIELD.test(field)) return "What should I say?";
+  if (isSelfField(field, description)) {
+    const noun = selfNoun(field, description);
+    const posting = /\b(post|upload|publish|share)\b/i.test(`${description} ${action}`);
+    return posting ? `Which ${app} ${noun} should I post to?` : `Which ${app} ${noun} should I use?`;
+  }
+  const noun = field.replace(/_id$/i, "").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim() || "one";
+  if (isIdField(field, "", description)) return `Which ${noun} in ${app}?`;
   return `What ${noun} should I use?`;
+}
+
+function selfNoun(field: string, description: string): string {
+  const blob = `${field} ${description}`.toLowerCase();
+  if (/\bpage\b/.test(blob)) return "page";
+  if (/\bchannel\b/.test(blob)) return "channel";
+  return "account";
 }
 
 export function confirmLine(steps: { appName: string; title: string; writes?: boolean; kind?: string; tool?: string | null; values: { field: string; display: string }[] }[], listener = false): string {

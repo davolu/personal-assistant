@@ -1,4 +1,5 @@
-import { chooseListTool, extractOptions, normalizeListedTool, slugBag, type ListedTool } from "@/lib/automatia-live";
+import { selfOptions } from "@/lib/automatia-self";
+import { chooseListTool, extractOptions, isSelfField, normalizeListedTool, slugBag, type ListedTool } from "@/lib/automatia-live";
 import { connectionSnapshot } from "@/lib/connection-status";
 import { createComposioProvider } from "@/lib/composio-provider";
 import { getSession } from "@/lib/session";
@@ -22,6 +23,11 @@ export async function POST(request: Request) {
   const snapshot = await connectionSnapshot(session.user.id, hint.name || hint.toolkit);
   if (!snapshot.connected) return Response.json({ mode: "type", reason: "needed" }, { headers });
   if (!process.env.COMPOSIO_API_KEY) return Response.json({ mode: "type" }, { headers });
+  if (isSelfField(hint.field, `${hint.help ?? ""} ${hint.label}`)) {
+    const own = await selfOptions(session.user.id, hint.toolkit);
+    if (own.length === 1 && own[0]) return Response.json({ mode: "fill", value: own[0].id, label: own[0].label }, { headers });
+    if (own.length > 1) return Response.json({ mode: "pick", options: own }, { headers });
+  }
   const searched = await listToolkitTools(hint.toolkit, `${hint.field} ${hint.label}`.slice(0, 80));
   let match = chooseListTool(searched, hint);
   if (!match) match = chooseListTool(await listToolkitTools(hint.toolkit), hint);

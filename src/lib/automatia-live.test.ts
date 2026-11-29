@@ -5,7 +5,12 @@ import {
   allowAnotherRun,
   approvalRowsFromPlan,
   askedForListener,
+  askForField,
   chooseListTool,
+  chooseSelfTool,
+  fieldDescriptions,
+  isSelfField,
+  optionsFromAccount,
   confirmLine,
   contentChip,
   doneLine,
@@ -183,6 +188,28 @@ test("a channel name is not an id, and a typed name can match one list item", ()
   assert.equal(askedForListener("Check latest mail in Gmail"), false);
   assert.equal(askedForListener("When a new email arrives, save it"), true);
   assert.match(confirmLine([{ appName: "Gmail", title: "Fetch emails", tool: "GMAIL_FETCH_EMAILS", values: [] }], true), /check once/);
+});
+
+test("own-account ids are filled from the signed-in user, not typed", () => {
+  assert.equal(isSelfField("ig_user_id"), true);
+  assert.equal(isSelfField("user_id"), true);
+  assert.equal(isSelfField("page_id"), true);
+  assert.equal(isSelfField("channel"), false);
+  assert.equal(isSelfField("channel_id", "The conversation to post the message into"), false);
+  assert.equal(isSelfField("channel_id", "Your channel to upload the video"), true);
+  const me: ListedTool = { slug: "APP_GET_ME", description: "Current user", required: [], queryArg: null, outputHasIdentity: true };
+  const accounts: ListedTool = { slug: "APP_LIST_ACCOUNTS", description: "Accounts", required: [], queryArg: null, outputHasIdentity: true };
+  const insights: ListedTool = { slug: "APP_GET_ACCOUNT_INSIGHTS", description: "Insights", required: [], queryArg: null, outputHasIdentity: false };
+  const childAccount: ListedTool = { slug: "APP_GET_ACCOUNT", description: "One account", required: ["account_id"], queryArg: null, outputHasIdentity: true };
+  assert.equal(chooseSelfTool([accounts, insights, childAccount, me])?.slug, me.slug);
+  assert.equal(chooseSelfTool([insights, childAccount]), null);
+  assert.deepEqual(optionsFromAccount({ id: "ca_123", toolkit: { slug: "instagram" }, data: { ig_user_id: "1784140001", username: "ada" } }), [{ id: "1784140001", label: "ada" }]);
+  assert.deepEqual(optionsFromAccount({ id: "ca_123", data: { id: "ca_999", name: "Ada" } }), []);
+  assert.equal(askForField("ig_user_id", "Instagram", "The Instagram user that publishes the media", "Publish media"), "Which Instagram account should I post to?");
+  assert.equal(askForField("ig_user_id", "Instagram"), "Which Instagram account should I use?");
+  assert.equal(askForField("page_id", "Facebook", "Your page"), "Which Facebook page should I use?");
+  assert.equal(fieldDescriptions({ input_parameters: { properties: { ig_user_id: { type: "string", description: "Your Instagram account" } } } }).ig_user_id, "Your Instagram account");
+  assert.doesNotMatch(askForField("ig_user_id", "Instagram", "publish the media"), /ig user/i);
 });
 
 test("approval rows and the hourly cap stay explicit", () => {

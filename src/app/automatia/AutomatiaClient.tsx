@@ -214,12 +214,15 @@ export function AutomatiaClient() {
     adoptPlan(parsed, requestText);
   }
 
-  async function submitAnswer(question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) {
+  async function submitAnswer(question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string, silent = false) {
     if (!plan?.session_id || busy) return;
     const token = ++generation.current;
     const requestText = request;
     const shown = typeof value === "string" ? value : display;
-    setLog((entries) => [...markAnswered(entries, question.id), { id: nextId("user"), type: "user", text: shown, small: true }]);
+    setLog((entries) => {
+      const answered = markAnswered(entries, question.id);
+      return silent ? answered : [...answered, { id: nextId("user"), type: "user", text: shown, small: true }];
+    });
     setActionBusy(true);
     setBusyStarted(Date.now());
     setWaitKind("update");
@@ -648,30 +651,45 @@ export function AutomatiaClient() {
     pushNote("error", "I couldn't open the connection. Try again.");
   }
 
+  const connectedKey = (connections ?? [])
+    .filter((item) => item.status === "connected")
+    .map((item) => item.slug)
+    .sort()
+    .join(",");
+
   useEffect(() => {
     if (!plan || activeQuestion(plan) || stage !== "gaps") return;
     let stop = false;
-    const steps = plan.steps.map((step) => ({ id: step.id, tool: step.tool, app: step.app, missing: step.missing, args: mergedArgs(step, fills) }));
+    const steps = plan.steps.map((step) => ({ id: step.id, title: step.title, tool: step.tool, app: step.app, missing: step.missing, args: mergedArgs(step, fills) }));
     void fetch("/api/automatia/gaps", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ steps }) })
       .then(async (response) => (response.ok ? response.json() : { gaps: localGaps(plan, fills) }))
-      .then((data: { gaps?: { step_id?: string; field?: string; pick?: boolean; label?: string }[] }) => {
+      .then((data: { gaps?: { step_id?: string; field?: string; pick?: boolean; label?: string; options?: { id?: string; label?: string }[] }[]; filled?: { step_id?: string; field?: string; value?: string; display?: string }[] }) => {
         if (stop) return;
+        const incoming = (data.filled ?? []).flatMap((item) => {
+          if (!item.step_id || !item.field || typeof item.value !== "string" || !item.value) return [];
+          return [{ stepId: item.step_id, field: item.field, value: item.value, display: item.display || item.value }];
+        });
+        const fresh = incoming.filter((item) => !fills.some((existing) => existing.stepId === item.stepId && existing.field === item.field && existing.value === item.value));
+        const merged = fresh.length ? [...fills.filter((item) => !fresh.some((next) => next.stepId === item.stepId && next.field === item.field)), ...fresh] : fills;
+        if (fresh.length) setFills(merged);
         const next = data.gaps?.[0];
         if (next?.step_id && next.field) {
           const step = plan.steps.find((item) => item.id === next.step_id);
+          const options = (next.options ?? []).flatMap((option) => (option.id && option.label ? [{ id: option.id, label: option.label }] : []));
           setGap({
             stepId: next.step_id,
             field: next.field,
-            label: next.label || askForField(next.field, step?.app?.name || "that app"),
+            label: next.label || askForField(next.field, step?.app?.name || "that app", "", step?.title || ""),
             pick: next.pick !== false,
             appName: step?.app?.name || "that app",
             appSlug: step?.app?.slug || "",
             logo: null,
+            ...(options.length ? { options } : {}),
           });
           return;
         }
         setGap(null);
-        setConfirmText(lineFor(plan, fills, request));
+        setConfirmText(lineFor(plan, merged, request));
         setStage("confirm");
       })
       .catch(() => {
@@ -683,11 +701,12 @@ export function AutomatiaClient() {
     return () => {
       stop = true;
     };
-  }, [plan, fills, stage, request]);
+  }, [plan, fills, stage, request, connectedKey]);
 
   async function answerGap(value: string, display: string) {
     if (!gap) return;
-    const resolved = gap.pick ? await resolvePick(gap, value, display) : { value, display };
+    const chosen = gap.options?.find((option) => option.id === value);
+    const resolved = chosen ? { value: chosen.id, display: chosen.label } : gap.pick ? await resolvePick(gap, value, display) : { value, display };
     if (!resolved) {
       pushNote("error", "Pick one from the list.");
       return;
@@ -733,7 +752,7 @@ export function AutomatiaClient() {
       context={context}
       onDraft={setDraft}
       onSend={(value, apps) => void sendChat(value, apps)}
-      onAnswer={(question, value, display) => void submitAnswer(question, value, display)}
+      onAnswer={(question, value, display, silent) => void submitAnswer(question, value, display, silent)}
       onOptional={(stepId, field, value) => void submitOptional(stepId, field, value)}
       onReview={reviewRun}
       onRun={(ids) => void runApproved(ids)}
@@ -782,7 +801,7 @@ function localGaps(plan: Plan, fills: { stepId: string; field: string; value: st
       step_id: step.id,
       field: gap.field,
       pick: gap.pick,
-      label: askForField(gap.field, step.app?.name || "that app"),
+      label: askForField(gap.field, step.app?.name || "that app", "", step.title || ""),
     })),
   );
 }
