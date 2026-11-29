@@ -1,41 +1,12 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { toolkitLogo } from "@/lib/toolkits";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
-import {
-  activeQuestion,
-  appName,
-  approvalLabel,
-  asPlan,
-  asSwapList,
-  blocksSteps,
-  blockedMessage,
-  changeMessage,
-  connectorLabel,
-  dependencyIds,
-  formatArgValue,
-  isFilledIn,
-  isOffer,
-  paramLabel,
-  planNote,
-  planningLine,
-  prefersSuggest,
-  publicPlannerError,
-  runViews,
-  sessionExpired,
-  stepTitle,
-  type ChatLogEntry,
-  type Plan,
-  type Step,
-  type SwapHit,
-  type SwapList,
-  type UiQuestion,
-} from "@/lib/automatia";
-import { ChatView, ViewToggle, type Health, type LoadKind } from "./chat-view";
+import { isComposioConnectUrl } from "@/lib/connect-url";
+import { assistantOpening, connectedLine, planApps, publicPlannerError, prefersSuggest, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
+import { ChatView, type Health, type LoadKind } from "./chat-view";
 
 const EXAMPLE = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
-const TONES = ["block-blue", "block-green", "block-coral", "block-yellow"] as const;
 const PLAN_WAIT_MS = 140_000;
 const SWAP_WAIT_MS = 70_000;
 
@@ -47,9 +18,9 @@ type Phase =
 
 type CallResult = { ok: boolean; status: number; data: unknown };
 
+const SAVED_CHAT = "automatia-chat";
+
 export function AutomatiaClient() {
-  const [mode, setMode] = useState<"chat" | "cards">("chat");
-  const [text, setText] = useState("");
   const [draft, setDraft] = useState("");
   const [log, setLog] = useState<ChatLogEntry[]>([]);
   const [phase, setPhase] = useState<Phase>({ name: "idle" });
@@ -63,11 +34,15 @@ export function AutomatiaClient() {
   const [swapBusy, setSwapBusy] = useState(false);
   const [swapError, setSwapError] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
-  const [addText, setAddText] = useState("");
-  const resultRef = useRef<HTMLDivElement>(null);
+  const [approving, setApproving] = useState(false);
+  const [stepRunning, setStepRunning] = useState(false);
+  const [connections, setConnections] = useState<AppConnection[] | null>(null);
+  const [returnedApp, setReturnedApp] = useState("");
   const requestRef = useRef("");
   const generation = useRef(0);
   const seq = useRef(0);
+  const pendingRef = useRef(false);
+  pendingRef.current = Boolean(connections?.some((item) => item.status === "pending"));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -94,12 +69,6 @@ export function AutomatiaClient() {
     return () => window.clearInterval(id);
   }, [waiting, startedAt]);
 
-  useEffect(() => {
-    if (phase.name !== "ready" && phase.name !== "error") return;
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    resultRef.current?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "nearest" });
-  }, [phase]);
-
   const busy = phase.name === "loading" || actionBusy;
   const plan = phase.name === "ready" ? phase.plan : null;
   const request = phase.name === "ready" ? phase.request : requestRef.current;
@@ -111,6 +80,16 @@ export function AutomatiaClient() {
 
   function withPlan(entries: ChatLogEntry[], next: Plan): ChatLogEntry[] {
     let updated = entries;
+    const opening = assistantOpening(next);
+    const answered = updated.some((entry) => entry.type === "question" && entry.state === "answered");
+    const assistantIndex = updated.findIndex((entry) => entry.type === "assistant");
+    if (opening && assistantIndex < 0) updated = [...updated, { id: nextId("assistant"), type: "assistant", text: opening }];
+    else if (opening && assistantIndex >= 0 && !answered) {
+      const copy = [...updated];
+      const current = copy[assistantIndex];
+      if (current?.type === "assistant") copy[assistantIndex] = { ...current, text: opening };
+      updated = copy;
+    }
     const change = changeMessage(next);
     if (change && !updated.some((entry) => entry.type === "change" && entry.text === change)) {
       updated = [...updated, { id: nextId("change"), type: "change", text: change }];
@@ -175,17 +154,11 @@ export function AutomatiaClient() {
     adoptPlan(parsed, next);
   }
 
-  async function onSubmit(event: FormEvent) {
-    event.preventDefault();
-    await startPlan(text);
-  }
-
   async function sendChat(raw: string, apps: string[] = []) {
     const next = raw.trim();
     if (!next || busy) return;
     if (!plan?.session_id) {
       setDraft("");
-      setText(next);
       await startPlan(next, apps);
       return;
     }
@@ -213,7 +186,7 @@ export function AutomatiaClient() {
         expireSession(plan);
         return;
       }
-      pushNote("error", publicPlannerError(result.data, "Could not change the plan. Try again."));
+      pushNote("error", publicPlannerError(result.data, "Could not change that. Try again."));
       return;
     }
     const parsed = asPlan(result.data);
@@ -282,39 +255,88 @@ export function AutomatiaClient() {
     adoptPlan(parsed, requestText);
   }
 
-  async function testRun() {
-    if (!plan?.session_id || busy) return;
+  function upsertProgress(entries: ChatLogEntry[], stepId: string, status: "running" | "done" | "failed", text: string): ChatLogEntry[] {
+    const index = entries.findIndex((entry) => entry.type === "progress" && entry.stepId === stepId && entry.status === "running");
+    const id = index >= 0 && entries[index]?.type === "progress" ? entries[index].id : nextId("progress");
+    const next: ChatLogEntry = { id, type: "progress", stepId, status, text };
+    if (index < 0) return [...entries, next];
+    const copy = [...entries];
+    copy[index] = next;
+    return copy;
+  }
+
+  function reviewRun() {
+    if (!plan || busy) return;
+    setApproving(true);
+  }
+
+  async function runApproved(approvedIds: string[]) {
+    if (!plan || busy) return;
     const token = ++generation.current;
-    const requestText = request;
-    const current = plan;
+    setApproving(false);
     setActionBusy(true);
     setBusyStarted(Date.now());
     setWaitKind("run");
-    const result = await call({ action: "run", session_id: plan.session_id }, PLAN_WAIT_MS);
+    setStepRunning(false);
+    const response = await fetch("/api/automatia/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        approved: true,
+        approved_ids: approvedIds,
+        steps: plan.steps.map((step) => ({
+          id: step.id,
+          kind: step.kind,
+          tool: step.tool,
+          title: step.title,
+          text: step.text,
+          app: step.app,
+          writes: step.writes === true,
+          risky: step.risky === true,
+          requires_approval: step.requires_approval === true,
+          args: Object.fromEntries(Object.entries(step.args).flatMap(([key, field]) => (field.value === undefined || field.value === "" ? [] : [[key, field.value]]))),
+        })),
+      }),
+    });
     if (generation.current !== token) {
       setActionBusy(false);
       setWaitKind(null);
+      setStepRunning(false);
       return;
     }
-    setActionBusy(false);
-    setWaitKind(null);
-    if (!result.ok) {
-      if (sessionExpired(result.status, result.data)) {
-        expireSession(current);
-        return;
+    if (!response.ok || !response.body) {
+      const data = (await response.json().catch(() => null)) as unknown;
+      setActionBusy(false);
+      setWaitKind(null);
+      pushNote("error", readableError(data, "That didn't run. Nothing was changed."));
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const take = async () => {
+      const chunk = await reader.read();
+      return chunk;
+    };
+    while (generation.current === token) {
+      const chunk = await take();
+      buffer += decoder.decode(chunk.value, { stream: !chunk.done });
+      const lines = buffer.split("\n");
+      buffer = chunk.done ? "" : lines.pop() ?? "";
+      for (const line of lines) {
+        const event = parseRunEvent(line);
+        if (!event) continue;
+        if (event.type === "done") continue;
+        setStepRunning(event.status === "running");
+        setLog((entries) => upsertProgress(entries, event.step_id, event.status, event.text));
       }
-      pushNote("error", publicPlannerError(result.data, "The sample run did not finish. Try again."));
-      return;
+      if (chunk.done) break;
     }
-    const parsed = asPlan(result.data);
-    if (!parsed) {
-      pushNote("error", "The sample run came back in an unexpected shape.");
-      return;
+    if (generation.current === token) {
+      setActionBusy(false);
+      setWaitKind(null);
+      setStepRunning(false);
     }
-    const merged: Plan = { ...parsed, ui: parsed.ui.length > 0 ? parsed.ui : current.ui, steps: parsed.steps.length > 0 ? parsed.steps : current.steps };
-    const runId = nextId("run");
-    setPhase({ name: "ready", plan: merged, request: requestText, editing: false, notice: "Sample run finished. Nothing was sent." });
-    setLog((entries) => [...withPlan(entries, merged), { id: runId, type: "run", results: runViews(merged) }]);
   }
 
   function cancelPlan() {
@@ -331,16 +353,19 @@ export function AutomatiaClient() {
     generation.current += 1;
     setLog([]);
     setDraft("");
-    setText("");
     setSwapFor(null);
     setActionBusy(false);
+    setApproving(false);
+    setStepRunning(false);
+    setConnections(null);
     setWaitKind(null);
     setPhase({ name: "idle" });
+    window.sessionStorage.removeItem(SAVED_CHAT);
   }
 
   function expireSession(current: Plan) {
-    pushNote("error", "That preview expired. Describe it again.");
-    setPhase({ name: "ready", plan: { ...current, session_id: undefined }, request, editing: false, notice: "That preview expired. Describe it again." });
+    pushNote("error", "That chat expired. Describe it again.");
+    setPhase({ name: "ready", plan: { ...current, session_id: undefined }, request, editing: false, notice: "That chat expired. Describe it again." });
   }
 
   async function openSwap(stepId: string) {
@@ -423,8 +448,8 @@ export function AutomatiaClient() {
     }
     setSwapFor(null);
     const noteId = nextId("note");
-    setPhase({ name: "ready", plan: next, request, editing, notice: "Step updated. Still a preview — nothing runs." });
-    setLog((entries) => [...withPlan(entries, next), { id: noteId, type: "note", text: "Swapped that step. Still a preview." }]);
+    setPhase({ name: "ready", plan: next, request, editing, notice: "Swapped that step." });
+    setLog((entries) => [...withPlan(entries, next), { id: noteId, type: "note", text: "Swapped that step." }]);
   }
 
   async function runWorkflow(workflowAction: "accept" | "remove" | "add" | "cancel", extra?: { index?: number; text?: string }) {
@@ -455,10 +480,9 @@ export function AutomatiaClient() {
       keep("The suggestion came back in an unexpected shape.");
       return;
     }
-    const notice = workflowAction === "accept" ? "Plan accepted. Still a preview — nothing runs." : workflowAction === "cancel" || next.status === "cancelled" ? "Cancelled. Nothing was run." : "";
+    const notice = workflowAction === "accept" ? "Got it. Nothing has run yet." : workflowAction === "cancel" || next.status === "cancelled" ? "Cancelled. Nothing was run." : "";
     const cancelled = workflowAction === "cancel" || next.status === "cancelled";
     setSwapFor(null);
-    setAddText("");
     setPhase({ name: "ready", plan: next, request, editing: workflowAction === "accept" || cancelled ? false : editing, notice });
     setLog((entries) => {
       const updated = withPlan(entries, next);
@@ -471,517 +495,161 @@ export function AutomatiaClient() {
     setPhase((current) => (current.name === "ready" ? { ...current, plan: { ...current.plan, session_id: sessionId } } : current));
   }
 
+  useEffect(() => {
+    const name = new URLSearchParams(window.location.search).get("connected")?.replace(/[\u0000-\u001f]+/g, " ").trim().slice(0, 80) ?? "";
+    if (!name) return;
+    setReturnedApp(name);
+    const url = new URL(window.location.href);
+    url.searchParams.delete("connected");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}`);
+  }, []);
+
+  useEffect(() => {
+    if (!returnedApp) return;
+    setLog((entries) => (entries.some((entry) => entry.type === "note" && entry.text === connectedLine(returnedApp)) ? entries : [...entries, { id: `back-${returnedApp}`, type: "note", text: connectedLine(returnedApp) }]));
+  }, [returnedApp]);
+
+  useEffect(() => {
+    try {
+      const raw = window.sessionStorage.getItem(SAVED_CHAT);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as { plan?: unknown; request?: unknown; log?: ChatLogEntry[] };
+      const restored = asPlan(saved.plan);
+      if (!restored || !Array.isArray(saved.log)) return;
+      setLog(saved.log);
+      requestRef.current = typeof saved.request === "string" ? saved.request : "";
+      setPhase({ name: "ready", plan: restored, request: requestRef.current, editing: false, notice: "" });
+    } catch {
+      window.sessionStorage.removeItem(SAVED_CHAT);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (phase.name !== "ready") return;
+    window.sessionStorage.setItem(SAVED_CHAT, JSON.stringify({ plan: phase.plan, request: phase.request, log }));
+  }, [phase, log]);
+
+  useEffect(() => {
+    if (!plan) return;
+    const apps = planApps(plan).map((app) => ({ slug: app.slug, name: app.name }));
+    if (apps.length === 0) {
+      setConnections([]);
+      return;
+    }
+    let stop = false;
+    const load = () => {
+      void fetch("/api/automatia/connect", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "status", apps }),
+      }).then(async (response) => {
+        if (stop) return;
+        if (response.status === 401) {
+          setConnections(apps.map((app) => ({ ...app, status: "signedout" as const })));
+          return;
+        }
+        const data = (await response.json().catch(() => null)) as { apps?: { slug?: string; name?: string; status?: string }[] } | null;
+        if (!data?.apps) return;
+        setConnections((current) => {
+          const pending = new Map((current ?? []).filter((item) => item.status === "pending" || item.status === "unavailable").map((item) => [item.slug, item.status]));
+          return data.apps!.flatMap((app) => {
+            if (!app.slug || !app.name) return [];
+            const live = app.status === "connected" ? "connected" : pending.get(app.slug) ?? "needed";
+            return [{ slug: app.slug, name: app.name, status: live === "pending" && app.status === "connected" ? "connected" : live }];
+          });
+        });
+      }).catch(() => undefined);
+    };
+    load();
+    const onFocus = () => load();
+    window.addEventListener("focus", onFocus);
+    const timer = window.setInterval(() => {
+      if (pendingRef.current) load();
+    }, 3000);
+    return () => {
+      stop = true;
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(timer);
+    };
+  }, [plan]);
+
+  async function connectApp(app: PlanApp) {
+    setConnections((current) => mergeConnection(current, app, "pending"));
+    const response = await fetch("/api/automatia/connect", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "start", app: { slug: app.slug, name: app.name } }),
+    });
+    const data = (await response.json().catch(() => null)) as { status?: string; url?: string } | null;
+    if (response.status === 401) {
+      setConnections((current) => mergeConnection(current, app, "signedout"));
+      return;
+    }
+    if (data?.status === "unavailable") {
+      setConnections((current) => mergeConnection(current, app, "unavailable"));
+      return;
+    }
+    if (data?.url && isComposioConnectUrl(data.url)) {
+      const popup = window.open(data.url, "_blank", "noopener,noreferrer");
+      if (!popup) window.location.assign(data.url);
+      return;
+    }
+    setConnections((current) => mergeConnection(current, app, "needed"));
+    pushNote("error", "I couldn't open the connection. Try again.");
+  }
+
   const loadKind: LoadKind = phase.name === "loading" ? "plan" : waitKind ?? "update";
   const chatPlan = phase.name === "ready" ? phase.plan : null;
+  const context: ChatContext = { approving, stepRunning, connections: connections ?? undefined };
 
-  if (mode === "chat") {
-    return (
-      <ChatView
-        log={log}
-        plan={chatPlan}
-        loading={busy}
-        loadKind={loadKind}
-        elapsed={elapsed}
-        waking={health === "waking"}
-        draft={draft}
-        health={health}
-        swap={{ stepId: swapFor, list: swapList, query: swapQuery, busy: swapBusy, error: swapError, onOpen: (id) => void openSwap(id), onQuery: setSwapQuery, onSearch: searchSwap, onChoose: (tool) => void chooseTool(tool) }}
-        offerBusy={actionBusy}
-        onDraft={setDraft}
-        onSend={(value, apps) => void sendChat(value, apps)}
-        onAnswer={(question, value, display) => void submitAnswer(question, value, display)}
-        onOptional={(stepId, field, value) => void submitOptional(stepId, field, value)}
-        onRun={() => void testRun()}
-        onCancel={cancelPlan}
-        onReset={resetPlan}
-        onExample={() => setDraft(EXAMPLE)}
-        onAcceptOffer={() => void runWorkflow("accept")}
-        onCancelOffer={() => void runWorkflow("cancel")}
-        onMode={setMode}
-      />
-    );
+  return (
+    <ChatView
+      log={log}
+      plan={chatPlan}
+      loading={busy}
+      loadKind={loadKind}
+      elapsed={elapsed}
+      waking={health === "waking"}
+      draft={draft}
+      health={health}
+      swap={{ stepId: swapFor, list: swapList, query: swapQuery, busy: swapBusy, error: swapError, onOpen: (id) => void openSwap(id), onQuery: setSwapQuery, onSearch: searchSwap, onChoose: (tool) => void chooseTool(tool) }}
+      offerBusy={actionBusy}
+      context={context}
+      onDraft={setDraft}
+      onSend={(value, apps) => void sendChat(value, apps)}
+      onAnswer={(question, value, display) => void submitAnswer(question, value, display)}
+      onOptional={(stepId, field, value) => void submitOptional(stepId, field, value)}
+      onReview={reviewRun}
+      onRun={(ids) => void runApproved(ids)}
+      onCloseReview={() => setApproving(false)}
+      onCancel={cancelPlan}
+      onReset={resetPlan}
+      onExample={() => setDraft(EXAMPLE)}
+      onAcceptOffer={() => void runWorkflow("accept")}
+      onCancelOffer={() => void runWorkflow("cancel")}
+      onConnect={(app) => void connectApp(app)}
+    />
+  );
+}
+
+function mergeConnection(current: AppConnection[] | null, app: PlanApp, status: AppConnection["status"]): AppConnection[] {
+  const next = (current ?? []).filter((item) => item.slug !== app.slug);
+  return [...next, { slug: app.slug, name: app.name, status }];
+}
+
+function parseRunEvent(line: string): { type: "step"; step_id: string; status: "running" | "done" | "failed"; text: string } | { type: "done" } | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as { type?: string; step_id?: string; status?: string; text?: string };
+    if (parsed.type === "done") return { type: "done" };
+    if (parsed.type === "step" && parsed.step_id && (parsed.status === "running" || parsed.status === "done" || parsed.status === "failed") && typeof parsed.text === "string") {
+      return { type: "step", step_id: parsed.step_id, status: parsed.status, text: parsed.text };
+    }
+  } catch {
+    return null;
   }
-
-  return (
-    <div className="mx-auto grid max-w-6xl gap-6 px-4 py-4 md:px-5 md:py-10 lg:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)] lg:items-start">
-      <section>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="kicker max-md:hidden">Planning preview</p>
-          <ViewToggle mode="cards" onChange={setMode} />
-        </div>
-        <h1 className="mt-2 max-w-xl text-balance text-3xl font-bold md:text-5xl">
-          Describe it. <span className="hl-chip">Nothing runs.</span>
-        </h1>
-        <p className="mt-3 max-w-xl text-muted">
-          Type what should happen, in plain language. Automatia lines the steps up, shows the apps, and marks anything still missing. This is a preview. It does not send, save, post, or change anything.
-        </p>
-        <HealthLine health={health} />
-        <form onSubmit={onSubmit} className="surface mt-5 p-3 md:p-4">
-          <label htmlFor="automatia-request" className="kicker">
-            What should happen?
-          </label>
-          <textarea
-            id="automatia-request"
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                event.preventDefault();
-                event.currentTarget.form?.requestSubmit();
-              }
-            }}
-            rows={6}
-            maxLength={4000}
-            required
-            disabled={busy}
-            placeholder="Whenever a new email arrives with an invoice, save it, tell the team, and put payday on the calendar."
-            className="mt-3 w-full resize-y rounded-2xl border border-line bg-ground px-4 py-3 text-base leading-relaxed outline-none focus-visible:border-ink disabled:opacity-60"
-          />
-          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <button type="button" className="btn-ghost w-full sm:w-auto" disabled={busy} onClick={() => setText(EXAMPLE)}>
-              Try an invoice example
-            </button>
-            <button type="submit" className="btn-ink w-full sm:w-auto disabled:opacity-60" disabled={busy}>
-              {phase.name === "loading" ? "Planning…" : "Show the plan"}
-            </button>
-          </div>
-          <p className="mt-3 text-sm text-muted">Usually 10–20 seconds. A cold start can take a little longer.</p>
-        </form>
-      </section>
-
-      <div ref={resultRef} aria-live="polite">
-        {phase.name === "loading" && <Planning elapsed={elapsed} waking={health === "waking"} />}
-        {phase.name === "error" && (
-          <p role="alert" className="rounded-3xl bg-danger-soft px-4 py-3 text-sm font-medium text-danger">
-            {phase.message}
-          </p>
-        )}
-        {phase.name === "idle" && <IdlePreview />}
-        {phase.name === "ready" && (
-          <PlanView
-            plan={phase.plan}
-            editing={phase.editing}
-            notice={phase.notice}
-            actionBusy={actionBusy}
-            addText={addText}
-            swapFor={swapFor}
-            swapList={swapList}
-            swapQuery={swapQuery}
-            swapBusy={swapBusy}
-            swapError={swapError}
-            onEdit={() => setPhase({ ...phase, editing: !phase.editing, notice: "" })}
-            onAccept={() => void runWorkflow("accept")}
-            onCancel={() => void runWorkflow("cancel")}
-            onRemove={(index) => void runWorkflow("remove", { index })}
-            onAddText={setAddText}
-            onAdd={(event) => {
-              event.preventDefault();
-              const next = addText.trim();
-              if (!next) return;
-              void runWorkflow("add", { text: next });
-            }}
-            onSwap={(id) => void openSwap(id)}
-            onSwapQuery={setSwapQuery}
-            onSearch={searchSwap}
-            onChoose={(tool) => void chooseTool(tool)}
-          />
-        )}
-      </div>
-    </div>
-  );
-}
-
-function HealthLine({ health }: { health: Health }) {
-  if (health === "unknown") return <p className="skeleton mt-4 h-8 w-56 rounded-full" />;
-  const waking = health === "waking";
-  const down = health === "down";
-  const label = down ? "The planner could not be reached" : waking ? "Planner is waking up · preview only" : "Planner is ready · preview only";
-  return (
-    <p className="mt-4 inline-flex min-h-8 items-center gap-2 rounded-full bg-panel px-3 text-sm font-semibold ring-1 ring-line">
-      <span className={`size-2.5 rounded-full ${down ? "bg-coral" : waking ? "bg-yellow" : "bg-green"}`} aria-hidden="true" />
-      {label}
-    </p>
-  );
-}
-
-function IdlePreview() {
-  return (
-    <div className="surface p-6 md:p-8">
-      <p className="kicker">Waiting</p>
-      <h2 className="mt-2 text-2xl font-bold">Your steps will land here</h2>
-      <p className="mt-2 max-w-md text-sm text-muted">Each step shows the app, what it would do, the details already filled in, and anything you still need to supply.</p>
-      <div className="mt-5 grid grid-cols-4 gap-2" aria-hidden="true">
-        <span className="h-3 rounded-full bg-blue" />
-        <span className="h-3 rounded-full bg-green" />
-        <span className="h-3 rounded-full bg-coral" />
-        <span className="h-3 rounded-full bg-yellow" />
-      </div>
-    </div>
-  );
-}
-
-function Planning({ elapsed, waking }: { elapsed: number; waking: boolean }) {
-  return (
-    <div role="status">
-      <p className="text-sm font-semibold">{planningLine(elapsed, waking)}</p>
-      <p className="mt-1 text-sm text-muted">{elapsed}s so far · usually 10–20 seconds</p>
-      <div className="mt-4 space-y-3">
-        {TONES.slice(0, 3).map((tone) => (
-          <div key={tone} className={`${tone} animate-pulse p-5`}>
-            <div className="h-3 w-24 rounded-full bg-white/70" />
-            <div className="mt-3 h-5 w-2/3 rounded-full bg-white/80" />
-            <div className="mt-4 h-16 rounded-2xl bg-white/70" />
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function PlanView({
-  plan,
-  editing,
-  notice,
-  actionBusy,
-  addText,
-  swapFor,
-  swapList,
-  swapQuery,
-  swapBusy,
-  swapError,
-  onEdit,
-  onAccept,
-  onCancel,
-  onRemove,
-  onAddText,
-  onAdd,
-  onSwap,
-  onSwapQuery,
-  onSearch,
-  onChoose,
-}: {
-  plan: Plan;
-  editing: boolean;
-  notice: string;
-  actionBusy: boolean;
-  addText: string;
-  swapFor: string | null;
-  swapList: SwapList | null;
-  swapQuery: string;
-  swapBusy: boolean;
-  swapError: string;
-  onEdit: () => void;
-  onAccept: () => void;
-  onCancel: () => void;
-  onRemove: (index: number) => void;
-  onAddText: (value: string) => void;
-  onAdd: (event: FormEvent) => void;
-  onSwap: (id: string) => void;
-  onSwapQuery: (value: string) => void;
-  onSearch: (event: FormEvent) => void;
-  onChoose: (tool: string) => void;
-}) {
-  const offer = isOffer(plan);
-  const note = planNote(plan);
-  const numbers = new Map(plan.steps.map((step, index) => [step.id, index + 1]));
-  return (
-    <div>
-      {notice && (
-        <p className="mb-4 rounded-3xl bg-gold-soft px-4 py-3 text-sm font-medium text-gold" role="status">
-          {notice}
-        </p>
-      )}
-      {offer && !blocksSteps(plan) && (
-        <OfferBanner editing={editing} plan={plan} busy={actionBusy} onEdit={onEdit} onAccept={onAccept} onCancel={onCancel} />
-      )}
-      {blocksSteps(plan) ? (
-        <div className="surface p-6">
-          <h2 className="text-2xl font-bold">{blockedMessage(plan)}</h2>
-          <p className="mt-2 text-sm text-muted">Nothing was run.</p>
-        </div>
-      ) : (
-        <>
-          {!offer && (
-            <div className="mb-4">
-              <p className="kicker">The plan</p>
-              <h2 className="mt-2 text-2xl font-bold">
-                {plan.steps.length} step{plan.steps.length === 1 ? "" : "s"}, in order
-              </h2>
-              <p className="mt-1 text-sm text-muted">
-                Preview only. {plan.requires_approval ? "Steps that would change something are marked Needs approval." : "Nothing here runs."}
-              </p>
-            </div>
-          )}
-          {note && <p className="mb-3 text-sm font-medium">{note}</p>}
-          <ol key={plan.session_id ?? "plan"}>
-            {plan.steps.map((step, index) => {
-              const deps = dependencyIds(step, plan.links);
-              const previous = plan.steps[index - 1];
-              const usesPrevious = previous ? deps.includes(previous.id) : false;
-              const also = deps.filter((id) => id !== previous?.id);
-              return (
-                <li key={step.id} className="grid grid-cols-[2.25rem_minmax(0,1fr)] gap-3">
-                  <div className="flex flex-col items-center" aria-hidden="true">
-                    {index > 0 && <span className={`h-4 w-0.5 ${usesPrevious ? "bg-ink" : "bg-line"}`} />}
-                    <span className="grid size-9 shrink-0 place-items-center rounded-full bg-ink text-xs font-bold text-ground">{index + 1}</span>
-                    {index < plan.steps.length - 1 && <span className="mt-1 w-0.5 flex-1 bg-line" />}
-                  </div>
-                  <div className={index === plan.steps.length - 1 ? "" : "pb-3"}>
-                    {index > 0 && <p className="mb-2 text-xs font-semibold text-muted">{connectorLabel(step.link, usesPrevious)}</p>}
-                    <StepCard
-                      step={step}
-                      tone={TONES[index % TONES.length]}
-                      approval={approvalLabel(step, plan.risky_steps, plan.write_steps)}
-                      also={also.map((id) => numbers.get(id) ?? id)}
-                      editing={offer && editing}
-                      removing={actionBusy}
-                      swapOpen={swapFor === step.id}
-                      swapList={swapFor === step.id ? swapList : null}
-                      swapQuery={swapQuery}
-                      swapBusy={swapBusy && swapFor === step.id}
-                      swapError={swapFor === step.id ? swapError : ""}
-                      onRemove={() => onRemove(index)}
-                      onSwap={() => onSwap(step.id)}
-                      onSwapQuery={onSwapQuery}
-                      onSearch={onSearch}
-                      onChoose={onChoose}
-                    />
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-          {offer && editing && !blocksSteps(plan) && (
-            <form onSubmit={onAdd} className="surface mt-4 p-4">
-              <label htmlFor="automatia-add" className="text-sm font-semibold">
-                Add a step
-              </label>
-              <div className="mt-2 flex flex-col gap-2 sm:flex-row">
-                <input
-                  id="automatia-add"
-                  value={addText}
-                  onChange={(event) => onAddText(event.target.value)}
-                  maxLength={500}
-                  placeholder="What should the new step do?"
-                  className="min-h-11 w-full rounded-full border border-line bg-ground px-4 text-base outline-none focus-visible:border-ink"
-                />
-                <button type="submit" className="btn-ink w-full sm:w-auto disabled:opacity-60" disabled={actionBusy || !addText.trim()}>
-                  Add
-                </button>
-              </div>
-            </form>
-          )}
-          {offer && !blocksSteps(plan) && (
-            <div className="mt-4">
-              <OfferActions editing={editing} busy={actionBusy} onEdit={onEdit} onAccept={onAccept} onCancel={onCancel} />
-            </div>
-          )}
-        </>
-      )}
-    </div>
-  );
-}
-
-function OfferBanner({ plan, editing, busy, onEdit, onAccept, onCancel }: { plan: Plan; editing: boolean; busy: boolean; onEdit: () => void; onAccept: () => void; onCancel: () => void }) {
-  const offer = plan.offer;
-  const subject = offer?.subject?.trim();
-  return (
-    <div className="block-yellow mb-4 p-5">
-      <p className="kicker">Suggested plan</p>
-      <h2 className="mt-2 text-2xl font-bold">{subject ? `A starting point for ${subject}` : "A starting point you can change"}</h2>
-      <p className="mt-2 text-sm">
-        {plan.steps.length} step{plan.steps.length === 1 ? "" : "s"}. Use this plan to fill the steps in, edit it first, or cancel. Still a preview — nothing runs.
-      </p>
-      {offer && offer.dropped.length > 0 && <p className="mt-3 text-sm"><span className="font-semibold">Left out.</span> {offer.dropped.join("; ")}</p>}
-      {offer && offer.notes.length > 0 && <p className="mt-2 text-sm"><span className="font-semibold">Not a step.</span> {offer.notes.join("; ")}</p>}
-      {offer && offer.needs_inputs.length > 0 && <p className="mt-2 text-sm"><span className="font-semibold">You will need to supply.</span> {offer.needs_inputs.join(", ")}</p>}
-      <div className="mt-4">
-        <OfferActions editing={editing} busy={busy} onEdit={onEdit} onAccept={onAccept} onCancel={onCancel} />
-      </div>
-    </div>
-  );
-}
-
-function OfferActions({ editing, busy, onEdit, onAccept, onCancel }: { editing: boolean; busy: boolean; onEdit: () => void; onAccept: () => void; onCancel: () => void }) {
-  return (
-    <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-      <button type="button" className="btn-ink w-full sm:w-auto disabled:opacity-60" disabled={busy} onClick={onAccept}>
-        {busy ? "Working…" : "Use this plan"}
-      </button>
-      <button type="button" className="btn-ghost w-full sm:w-auto disabled:opacity-60" disabled={busy} onClick={onEdit}>
-        {editing ? "Close editor" : "Edit"}
-      </button>
-      <button type="button" className="btn-ghost w-full sm:w-auto disabled:opacity-60" disabled={busy} onClick={onCancel}>
-        Cancel
-      </button>
-    </div>
-  );
-}
-
-function StepCard({
-  step,
-  tone,
-  approval,
-  also,
-  editing,
-  removing,
-  swapOpen,
-  swapList,
-  swapQuery,
-  swapBusy,
-  swapError,
-  onRemove,
-  onSwap,
-  onSwapQuery,
-  onSearch,
-  onChoose,
-}: {
-  step: Step;
-  tone: (typeof TONES)[number];
-  approval: string | null;
-  also: Array<number | string>;
-  editing: boolean;
-  removing: boolean;
-  swapOpen: boolean;
-  swapList: SwapList | null;
-  swapQuery: string;
-  swapBusy: boolean;
-  swapError: string;
-  onRemove: () => void;
-  onSwap: () => void;
-  onSwapQuery: (value: string) => void;
-  onSearch: (event: FormEvent) => void;
-  onChoose: (tool: string) => void;
-}) {
-  const name = appName(step);
-  const missing = new Set(step.missing);
-  const filled = Object.entries(step.args);
-  const missingOnly = step.missing.filter((field) => !filled.some(([key]) => key === field));
-  const searchId = useId();
-  return (
-    <article className={`${tone} pop-in p-4 md:p-5`}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <AppMark name={name} />
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold opacity-80">{name}</p>
-            <h3 className="text-xl font-bold leading-tight">{stepTitle(step)}</h3>
-          </div>
-        </div>
-        {approval && <span className="shrink-0 rounded-full bg-ink px-2.5 py-1 text-center text-xs font-semibold text-ground">{approval}</span>}
-      </div>
-      {step.text && <p className="mt-3 text-sm leading-relaxed opacity-90">“{step.text}”</p>}
-      {step.condition && <p className="mt-2 text-sm font-semibold">Only when {step.condition}</p>}
-      {step.loop && <p className="mt-2 text-sm font-semibold">For each {step.loop}</p>}
-      {also.length > 0 && <p className="mt-2 text-sm font-semibold">Also uses {also.map((item) => (typeof item === "number" ? `step ${item}` : "an earlier step")).join(" and ")}</p>}
-      {step.unavailable && <p className="mt-2 text-sm font-semibold">No matching action for this part.</p>}
-      {step.description && <p className="mt-2 line-clamp-3 text-sm opacity-80">{step.description}</p>}
-      {(missingOnly.length > 0 || filled.length > 0) && (
-        <ul className="mt-4 space-y-2 rounded-2xl bg-panel p-3 text-ink">
-          {missingOnly.map((field) => (
-            <li key={field} className="rounded-xl bg-danger-soft px-3 py-2 text-sm">
-              <span className="font-semibold text-danger">{paramLabel(field)}</span>
-              <span className="mt-0.5 block text-danger">Still needed</span>
-            </li>
-          ))}
-          {filled.map(([field, arg]) => {
-            const shown = formatArgValue(arg.value);
-            const needed = missing.has(field) || !shown;
-            const filledIn = isFilledIn(arg);
-            return (
-              <li key={field} className={`rounded-xl px-3 py-2 text-sm ${needed ? "bg-danger-soft" : "bg-ground"}`}>
-                <span className="flex flex-wrap items-center gap-2">
-                  <span className={`font-semibold ${needed ? "text-danger" : ""}`}>{paramLabel(field)}</span>
-                  {filledIn && !needed && <span className="rounded-full bg-line px-2 py-0.5 text-xs font-semibold text-muted">Filled in</span>}
-                </span>
-                <span className={`mt-0.5 block break-words ${needed ? "text-danger" : filledIn ? "text-muted" : ""}`}>{needed ? "Still needed" : shown}</span>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-        {step.tool && (
-          <button type="button" className="btn-ghost w-full bg-panel sm:w-auto" aria-expanded={swapOpen} aria-label={swapOpen ? `Close swap for ${stepTitle(step)}` : `Swap ${stepTitle(step)}`} onClick={onSwap}>
-            {swapOpen ? "Close swap" : "Swap"}
-          </button>
-        )}
-        {editing && (
-          <button type="button" className="btn-ghost w-full bg-panel sm:w-auto disabled:opacity-60" disabled={removing} onClick={onRemove}>
-            Remove this step
-          </button>
-        )}
-      </div>
-      {swapOpen && (
-        <div className="mt-3 rounded-2xl bg-panel p-3 text-ink">
-          <p className="text-sm font-semibold">Other actions for this step</p>
-          {swapBusy && <p className="mt-2 text-sm text-muted">Looking those up…</p>}
-          {swapError && <p className="mt-2 text-sm font-medium text-danger">{swapError}</p>}
-          {swapList && swapList.alternatives.length === 0 && !swapBusy && <p className="mt-2 text-sm text-muted">No other actions are lined up. Search for one.</p>}
-          <ul className="mt-2">
-            {(swapList?.alternatives ?? []).map((hit) => (
-              <SwapChoice key={hit.tool} hit={hit} disabled={swapBusy} onChoose={() => onChoose(hit.tool)} />
-            ))}
-          </ul>
-          <form onSubmit={onSearch} className="mt-3 flex flex-col gap-2 sm:flex-row">
-            <label className="sr-only" htmlFor={searchId}>
-              Search for another action
-            </label>
-            <input
-              id={searchId}
-              value={swapQuery}
-              onChange={(event) => onSwapQuery(event.target.value)}
-              maxLength={500}
-              placeholder="Search for another action"
-              className="min-h-11 w-full rounded-full border border-line bg-ground px-4 text-base outline-none focus-visible:border-ink"
-            />
-            <button type="submit" className="btn-ink w-full sm:w-auto disabled:opacity-60" disabled={swapBusy || !swapQuery.trim()}>
-              Search
-            </button>
-          </form>
-          {swapList && swapList.search.length > 0 && (
-            <>
-              <p className="mt-3 text-sm font-semibold">Other matches</p>
-              <ul>
-                {swapList.search.map((hit) => (
-                  <SwapChoice key={hit.tool} hit={hit} disabled={swapBusy} onChoose={() => onChoose(hit.tool)} />
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
-      )}
-    </article>
-  );
-}
-
-function SwapChoice({ hit, disabled, onChoose }: { hit: SwapHit; disabled: boolean; onChoose: () => void }) {
-  const name = hit.app?.name || "App";
-  return (
-    <li>
-      <button type="button" className="press flex min-h-11 w-full items-center gap-3 rounded-xl px-2 py-1.5 text-left hover:bg-ground disabled:opacity-60" disabled={disabled} onClick={onChoose}>
-        <AppMark name={name} small />
-        <span className="min-w-0">
-          <span className="block truncate font-semibold">{hit.title}</span>
-          <span className="block truncate text-xs text-muted">{name}{hit.risky ? " · risky" : hit.writes ? " · changes data" : ""}</span>
-        </span>
-      </button>
-    </li>
-  );
-}
-
-function AppMark({ name, small = false }: { name: string; small?: boolean }) {
-  const logo = toolkitLogo(name, 64);
-  const [failed, setFailed] = useState(false);
-  const size = small ? "size-8" : "size-10";
-  const letter = name.trim().charAt(0).toUpperCase() || "?";
-  if (!logo || failed) {
-    return <span className={`grid ${size} shrink-0 place-items-center rounded-xl bg-white text-sm font-bold text-ink`}>{letter}</span>;
-  }
-  return (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img src={logo} alt="" width={40} height={40} className={`${size} shrink-0 rounded-xl bg-white object-contain p-1.5`} onError={() => setFailed(true)} />
-  );
+  return null;
 }
 
 async function call(body: Record<string, unknown>, waitMs: number): Promise<CallResult> {

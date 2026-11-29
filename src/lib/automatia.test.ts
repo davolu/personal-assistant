@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { appBarTitle, isAppPath } from "../components/app-routes";
 import {
   activeQuestion,
+  assistantOpening,
   answerParts,
   answerDisplay,
   cleanAppSlugs,
@@ -152,6 +153,16 @@ test("expired sessions are distinguishable from a missing step", () => {
   assert.equal(sessionExpired(409, { detail: "Unknown or expired session_id." }), false);
 });
 
+test("the opening sounds like a person and does not repeat the app", () => {
+  const plan = asPlan({
+    steps: [{ id: "s1", kind: "trigger", depends_on: [], args: {}, missing: [] }],
+    ui: [{ type: "trigger", step_id: "s1", text: "When a new email arrives in Gmail with an invoice attached", app: { name: "Gmail" }, variables: [] }],
+  });
+  assert.ok(plan);
+  assert.equal(assistantOpening(plan), "Got it. I'll watch your Gmail for a new email with an invoice attached.");
+  assert.doesNotMatch(assistantOpening(plan), /\bplan\b/i);
+});
+
 test("the loading line stays calm and stretches on a cold start", () => {
   assert.match(planningLine(2, false), /Reading/);
   assert.match(planningLine(12, false), /Laying the steps/);
@@ -165,14 +176,21 @@ test("automatia is an inner page and its copy does not name a model", () => {
   const page = readFileSync(new URL("../app/automatia/AutomatiaClient.tsx", import.meta.url), "utf8");
   const chat = readFileSync(new URL("../app/automatia/chat-view.tsx", import.meta.url), "utf8");
   const route = readFileSync(new URL("../app/api/automatia/route.ts", import.meta.url), "utf8");
+  const runRoute = readFileSync(new URL("../app/api/automatia/run/route.ts", import.meta.url), "utf8");
+  const lib = readFileSync(new URL("./automatia.ts", import.meta.url), "utf8");
   const combined = `${page}\n${chat}\n${route}`;
   assert.doesNotMatch(combined, /\b(claude|gpt-?[0-9]|gemini|llama|mistral|anthropic|openai|llm|gliner)\b/i);
-  assert.match(page, /Nothing runs/);
-  assert.match(page, /useState<"chat" \| "cards">\("chat"\)/);
+  assert.doesNotMatch(combined, /preview only|Test run \(dry\)|Nothing runs|New plan|useState<"chat" \| "cards">/);
+  assert.match(chat, /New chat/);
   assert.match(chat, /Coming soon/);
+  assert.match(lib, /Live triggers aren't on yet/);
+  assert.match(chat, /triggerHonesty/);
+  assert.match(runRoute, /getSession/);
+  assert.match(runRoute, /COMPOSIO_API_KEY/);
   assert.match(chat, /More options/);
   assert.match(chat, /data-automatia-composer/);
   assert.match(chat, /Type a message…/);
+  assert.doesNotMatch(`${page}\n${chat}`, /COMPOSIO_API_KEY/);
   assert.match(chat, /<textarea/);
   assert.match(chat, /isImeKey/);
   assert.doesNotMatch(chat, /contentEditable/);
@@ -234,7 +252,7 @@ test("typing an app name suggests that app and a plan can carry its slug", () =>
   assert.deepEqual(planned, { path: "/plan", body: { text: "When Gmail gets an invoice, save it.", suggest_workflow: true, include_schema: false, apps: ["gmail", "googlesheets"] } });
 });
 
-test("answer, optional, edit, and run stay on the dry planner", () => {
+test("answer, optional, and edit stay on the planner, and run does not", () => {
   const answer = upstreamCall({ action: "answer", session_id: "abc", step_id: "s5", field: "markdown_text", value: "Hello {trigger.sender}" });
   assert.deepEqual(answer, { path: "/answer", body: { session_id: "abc", step_id: "s5", field: "markdown_text", value: "Hello {trigger.sender}", include_schema: false } });
   const optional = upstreamCall({ action: "optional", session_id: "abc", step_id: "s6", field: "location", value: false });
@@ -242,7 +260,7 @@ test("answer, optional, edit, and run stay on the dry planner", () => {
   const edited = upstreamCall({ action: "edit", session_id: "abc", text: " remove the Trello step " });
   assert.deepEqual(edited, { path: "/edit", body: { session_id: "abc", text: "remove the Trello step", include_schema: false } });
   const run = upstreamCall({ action: "run", session_id: "abc" });
-  assert.deepEqual(run, { path: "/run", body: { session_id: "abc" } });
+  assert.equal("error" in run, true);
   assert.equal("error" in upstreamCall({ action: "answer", step_id: "s2", field: "spreadsheet_id", value: "x" }), true);
   assert.equal("error" in upstreamCall({ action: "answer", session_id: "abc", step_id: "s2", field: "spreadsheet_id", value: "  " }), true);
   assert.equal("error" in upstreamCall({ action: "edit", session_id: "abc", text: "x".repeat(501) }), true);
@@ -294,7 +312,7 @@ test("ui pieces drive one question, plain labels, and the chat order", () => {
     plan,
     false,
   );
-  assert.deepEqual(frames.map((frame) => frame.type), ["user", "summary", "trigger", "question"]);
+  assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "question"]);
   assert.equal(frames.find((frame) => frame.type === "question" && frame.locked), undefined);
   const done = asPlan({ ...plan, next_question: null, ui: plan.ui.map((piece) => piece.type === "question" ? { ...piece, active: false } : piece), edit: { message: "Removed the step “Add card”.", removed: "s4", changed: ["s4"] }, results: [{ step_id: "s1", status: "done", result: { count: 3, name: "item (1)" } }] });
   assert.ok(done);
@@ -303,7 +321,7 @@ test("ui pieces drive one question, plain labels, and the chat order", () => {
   assert.equal(runViews(done)[0]?.line, "3 sample items. Nothing was sent.");
   assert.equal(runViews(done)[0]?.app, "Gmail");
   const after = chatFrames([{ id: "u1", type: "user", text: "Invoice" }, { id: "r1", type: "run", results: runViews(done) }], done, true);
-  assert.deepEqual(after.map((frame) => frame.type), ["user", "summary", "trigger", "action", "run", "typing"]);
+  assert.deepEqual(after.map((frame) => frame.type), ["user", "assistant", "action", "run", "typing"]);
 
   const retried = chatFrames(
     [
@@ -316,10 +334,10 @@ test("ui pieces drive one question, plain labels, and the chat order", () => {
     plan,
     false,
   );
-  assert.deepEqual(retried.map((frame) => frame.type), ["user", "summary", "trigger", "question", "user", "error", "question"]);
+  assert.deepEqual(retried.map((frame) => frame.type), ["user", "assistant", "user", "error", "question"]);
   const asked = retried.filter((frame) => frame.type === "question");
-  assert.equal(asked[0]?.type === "question" && asked[0].locked, true);
-  assert.equal(asked[1]?.type === "question" && asked[1].locked, false);
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0]?.type === "question" && asked[0].locked, false);
 });
 
 test("variable pills keep their spacing and object fields stay plain", () => {

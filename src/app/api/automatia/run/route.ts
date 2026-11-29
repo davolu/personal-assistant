@@ -1,0 +1,81 @@
+import { allowAnotherRun, parseLiveRun, publicRunError, rememberedRuns, rememberRun, runLiveSteps, slugBag, type RunEvent } from "@/lib/automatia-live";
+import { connectionSnapshot } from "@/lib/connection-status";
+import { createComposioProvider } from "@/lib/composio-provider";
+import { getSession } from "@/lib/session";
+export const maxDuration = 300;
+
+const jsonHeaders = { "cache-control": "no-store" };
+
+export async function POST(request: Request) {
+  const session = await getSession();
+  if (!session?.user?.id) return Response.json({ error: "Sign in to run this." }, { status: 401, headers: jsonHeaders });
+  if (!process.env.COMPOSIO_API_KEY) return Response.json({ error: "Running isn't available right now." }, { status: 503, headers: jsonHeaders });
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "Send the request as JSON." }, { status: 400, headers: jsonHeaders });
+  }
+  const parsed = parseLiveRun(body);
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400, headers: jsonHeaders });
+  const userId = session.user.id;
+  const allowed = await admit(userId);
+  if (!allowed.ok) return Response.json({ error: allowed.message }, { status: 429, headers: jsonHeaders });
+
+  const snapshot = await connectionSnapshot(userId);
+  const provider = createComposioProvider({ slugsForUser: async () => slugBag(snapshot.active) });
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      const emit = (event: RunEvent) => controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+      try {
+        await runLiveSteps(parsed.steps, async (tool, args) => {
+          try {
+            const outcome = await provider.call(userId, tool, args);
+            if (!outcome.ok || outcome.error) {
+              const message = outcome.error?.code === "NOT_CONNECTED" ? "Connect the app first, then try again." : outcome.error?.message || "That step didn't go through.";
+              return { ok: false, error: message };
+            }
+            return { ok: true, data: outcome.data };
+          } catch (error) {
+            return { ok: false, error: publicRunError(error) };
+          }
+        }, emit);
+      } catch {
+        emit({ type: "step", step_id: "run", status: "failed", text: "That step didn't go through. Nothing after it ran." });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+  return new Response(stream, {
+    headers: {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+      "x-accel-buffering": "no",
+    },
+  });
+}
+
+async function admit(userId: string): Promise<{ ok: true } | { ok: false; message: string }> {
+  let recent = rememberedRuns(userId);
+  try {
+    const { prisma } = await import("@/lib/prisma");
+    const since = new Date(Date.now() - 60 * 60 * 1000);
+    recent = Math.max(recent, await prisma.usageLedger.count({ where: { userId, type: "automatia_run", createdAt: { gte: since } } }));
+  } catch {
+    // The memory count still applies when the ledger cannot be read.
+  }
+  const decision = allowAnotherRun(recent);
+  if (!decision.ok) return decision;
+  rememberRun(userId);
+  try {
+    const { prisma } = await import("@/lib/prisma");
+    await prisma.usageLedger.create({
+      data: { userId, type: "automatia_run", units: { source: "automatia" }, credits: 0, costUsd: 0 },
+    });
+  } catch {
+    // The memory slot was already taken.
+  }
+  return { ok: true };
+}
