@@ -4,12 +4,14 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { toolkitLogo } from "@/lib/toolkits";
 import { readableError } from "@/lib/readable-error";
 import {
+  activeQuestion,
   appName,
   approvalLabel,
   asPlan,
   asSwapList,
   blocksSteps,
   blockedMessage,
+  changeMessage,
   connectorLabel,
   dependencyIds,
   formatArgValue,
@@ -19,13 +21,17 @@ import {
   planNote,
   planningLine,
   prefersSuggest,
+  runViews,
   sessionExpired,
   stepTitle,
+  type ChatLogEntry,
   type Plan,
   type Step,
   type SwapHit,
   type SwapList,
+  type UiQuestion,
 } from "@/lib/automatia";
+import { ChatView, ViewToggle, type Health, type LoadKind } from "./chat-view";
 
 const EXAMPLE = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
 const TONES = ["block-blue", "block-green", "block-coral", "block-yellow"] as const;
@@ -38,14 +44,17 @@ type Phase =
   | { name: "error"; message: string }
   | { name: "ready"; plan: Plan; request: string; editing: boolean; notice: string };
 
-type Health = "unknown" | "ready" | "waking" | "down";
-
 type CallResult = { ok: boolean; status: number; data: unknown };
 
 export function AutomatiaClient() {
+  const [mode, setMode] = useState<"chat" | "cards">("chat");
   const [text, setText] = useState("");
+  const [draft, setDraft] = useState("");
+  const [log, setLog] = useState<ChatLogEntry[]>([]);
   const [phase, setPhase] = useState<Phase>({ name: "idle" });
   const [elapsed, setElapsed] = useState(0);
+  const [waitKind, setWaitKind] = useState<LoadKind | null>(null);
+  const [busyStarted, setBusyStarted] = useState(0);
   const [health, setHealth] = useState<Health>("unknown");
   const [swapFor, setSwapFor] = useState<string | null>(null);
   const [swapList, setSwapList] = useState<SwapList | null>(null);
@@ -57,6 +66,7 @@ export function AutomatiaClient() {
   const resultRef = useRef<HTMLDivElement>(null);
   const requestRef = useRef("");
   const generation = useRef(0);
+  const seq = useRef(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -73,14 +83,15 @@ export function AutomatiaClient() {
     return () => controller.abort();
   }, []);
 
+  const waiting = phase.name === "loading" || actionBusy;
+  const startedAt = phase.name === "loading" ? phase.started : busyStarted;
   useEffect(() => {
-    if (phase.name !== "loading") return;
-    const started = phase.started;
-    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    if (!waiting) return;
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
     tick();
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [phase]);
+  }, [waiting, startedAt]);
 
   useEffect(() => {
     if (phase.name !== "ready" && phase.name !== "error") return;
@@ -92,28 +103,224 @@ export function AutomatiaClient() {
   const plan = phase.name === "ready" ? phase.plan : null;
   const request = phase.name === "ready" ? phase.request : requestRef.current;
 
-  async function onSubmit(event: FormEvent) {
-    event.preventDefault();
-    const next = text.trim();
+  function nextId(prefix: string) {
+    seq.current += 1;
+    return `${prefix}-${seq.current}`;
+  }
+
+  function withPlan(entries: ChatLogEntry[], next: Plan): ChatLogEntry[] {
+    let updated = entries;
+    const change = changeMessage(next);
+    if (change && !updated.some((entry) => entry.type === "change" && entry.text === change)) {
+      updated = [...updated, { id: nextId("change"), type: "change", text: change }];
+    }
+    const active = activeQuestion(next);
+    if (active && !updated.some((entry) => entry.type === "question" && entry.question.id === active.id)) {
+      updated = [...updated, { id: active.id, type: "question", question: active }];
+    }
+    return updated;
+  }
+
+  function pushNote(kind: "error" | "note", message: string) {
+    setLog((entries) => [...entries, { id: nextId(kind), type: kind, text: message }]);
+  }
+
+  function adoptPlan(next: Plan, requestText: string, editing = false, notice = "") {
+    setSwapFor(null);
+    setPhase({ name: "ready", plan: next, request: requestText, editing, notice });
+    setLog((entries) => withPlan(entries, next));
+  }
+
+  async function startPlan(raw: string) {
+    const next = raw.trim();
     if (!next || busy) return;
     const token = ++generation.current;
     requestRef.current = next;
     setSwapFor(null);
     setSwapBusy(false);
+    setWaitKind("plan");
+    setLog([{ id: nextId("user"), type: "user", text: next }]);
     setPhase({ name: "loading", started: Date.now() });
     const action = prefersSuggest(next) ? "suggest" : "plan";
     const result = await call({ action, text: next }, PLAN_WAIT_MS);
     if (generation.current !== token) return;
+    setWaitKind(null);
     if (!result.ok) {
-      setPhase({ name: "error", message: readableError(result.data, "The planner could not build that. Try again.") });
+      const message = readableError(result.data, "The planner could not build that. Try again.");
+      pushNote("error", message);
+      setPhase({ name: "error", message });
       return;
     }
     const parsed = asPlan(result.data);
     if (!parsed) {
-      setPhase({ name: "error", message: "The planner returned something unexpected. Try again." });
+      const message = "The planner returned something unexpected. Try again.";
+      pushNote("error", message);
+      setPhase({ name: "error", message });
       return;
     }
-    setPhase({ name: "ready", plan: parsed, request: next, editing: false, notice: "" });
+    adoptPlan(parsed, next);
+  }
+
+  async function onSubmit(event: FormEvent) {
+    event.preventDefault();
+    await startPlan(text);
+  }
+
+  async function sendChat(raw: string) {
+    const next = raw.trim();
+    if (!next || busy) return;
+    if (!plan?.session_id) {
+      setDraft("");
+      setText(next);
+      await startPlan(next);
+      return;
+    }
+    if (next.length > 500) {
+      pushNote("error", "Keep the change under 500 characters.");
+      return;
+    }
+    const token = ++generation.current;
+    const requestText = request;
+    setDraft("");
+    setLog((entries) => [...entries, { id: nextId("user"), type: "user", text: next }]);
+    setActionBusy(true);
+    setBusyStarted(Date.now());
+    setWaitKind("update");
+    const result = await call({ action: "edit", session_id: plan.session_id, text: next }, PLAN_WAIT_MS);
+    if (generation.current !== token) {
+      setActionBusy(false);
+      setWaitKind(null);
+      return;
+    }
+    setActionBusy(false);
+    setWaitKind(null);
+    if (!result.ok) {
+      if (sessionExpired(result.status, result.data)) {
+        expireSession(plan);
+        return;
+      }
+      pushNote("error", readableError(result.data, "Could not change the plan. Try again."));
+      return;
+    }
+    const parsed = asPlan(result.data);
+    if (!parsed) {
+      pushNote("error", "The planner returned something unexpected. Try again.");
+      return;
+    }
+    adoptPlan(parsed, requestText);
+  }
+
+  async function submitAnswer(question: UiQuestion, value: string | number | boolean, display: string) {
+    if (!plan?.session_id || busy) return;
+    const token = ++generation.current;
+    const requestText = request;
+    setLog((entries) => [...entries, { id: nextId("user"), type: "user", text: display, small: true }]);
+    setActionBusy(true);
+    setBusyStarted(Date.now());
+    setWaitKind("update");
+    const result = await call({ action: "answer", session_id: plan.session_id, step_id: question.step_id, field: question.field, value }, PLAN_WAIT_MS);
+    if (generation.current !== token) {
+      setActionBusy(false);
+      setWaitKind(null);
+      return;
+    }
+    finishMutation(result, plan, requestText, "Could not save that answer. Try again.");
+  }
+
+  async function submitOptional(stepId: string, field: string, value: string | number | boolean) {
+    if (!plan?.session_id || busy) return;
+    const token = ++generation.current;
+    const requestText = request;
+    setActionBusy(true);
+    setBusyStarted(Date.now());
+    setWaitKind("update");
+    const result = await call({ action: "optional", session_id: plan.session_id, step_id: stepId, field, value }, PLAN_WAIT_MS);
+    if (generation.current !== token) {
+      setActionBusy(false);
+      setWaitKind(null);
+      return;
+    }
+    finishMutation(result, plan, requestText, "Could not update that option. Try again.");
+  }
+
+  function finishMutation(result: CallResult, current: Plan, requestText: string, fallback: string) {
+    setActionBusy(false);
+    setWaitKind(null);
+    if (!result.ok) {
+      if (sessionExpired(result.status, result.data)) {
+        expireSession(current);
+        return;
+      }
+      pushNote("error", readableError(result.data, fallback));
+      return;
+    }
+    const parsed = asPlan(result.data);
+    if (!parsed) {
+      pushNote("error", "The planner returned something unexpected. Try again.");
+      return;
+    }
+    adoptPlan(parsed, requestText);
+  }
+
+  async function testRun() {
+    if (!plan?.session_id || busy) return;
+    const token = ++generation.current;
+    const requestText = request;
+    const current = plan;
+    setActionBusy(true);
+    setBusyStarted(Date.now());
+    setWaitKind("run");
+    const result = await call({ action: "run", session_id: plan.session_id }, PLAN_WAIT_MS);
+    if (generation.current !== token) {
+      setActionBusy(false);
+      setWaitKind(null);
+      return;
+    }
+    setActionBusy(false);
+    setWaitKind(null);
+    if (!result.ok) {
+      if (sessionExpired(result.status, result.data)) {
+        expireSession(current);
+        return;
+      }
+      pushNote("error", readableError(result.data, "The sample run did not finish. Try again."));
+      return;
+    }
+    const parsed = asPlan(result.data);
+    if (!parsed) {
+      pushNote("error", "The sample run came back in an unexpected shape.");
+      return;
+    }
+    const merged: Plan = { ...parsed, ui: parsed.ui.length > 0 ? parsed.ui : current.ui, steps: parsed.steps.length > 0 ? parsed.steps : current.steps };
+    const runId = nextId("run");
+    setPhase({ name: "ready", plan: merged, request: requestText, editing: false, notice: "Sample run finished. Nothing was sent." });
+    setLog((entries) => [...withPlan(entries, merged), { id: runId, type: "run", results: runViews(merged) }]);
+  }
+
+  function cancelPlan() {
+    if (!plan) return;
+    if (isOffer(plan)) {
+      void runWorkflow("cancel");
+      return;
+    }
+    pushNote("note", "Cancelled. Nothing was run.");
+    setPhase({ name: "ready", plan: { ...plan, status: "cancelled" }, request, editing: false, notice: "Cancelled. Nothing was run." });
+  }
+
+  function resetPlan() {
+    generation.current += 1;
+    setLog([]);
+    setDraft("");
+    setText("");
+    setSwapFor(null);
+    setActionBusy(false);
+    setWaitKind(null);
+    setPhase({ name: "idle" });
+  }
+
+  function expireSession(current: Plan) {
+    pushNote("error", "That preview expired. Describe it again.");
+    setPhase({ name: "ready", plan: { ...current, session_id: undefined }, request, editing: false, notice: "That preview expired. Describe it again." });
   }
 
   async function openSwap(stepId: string) {
@@ -195,7 +402,9 @@ export function AutomatiaClient() {
       return;
     }
     setSwapFor(null);
+    const noteId = nextId("note");
     setPhase({ name: "ready", plan: next, request, editing, notice: "Step updated. Still a preview — nothing runs." });
+    setLog((entries) => [...withPlan(entries, next), { id: noteId, type: "note", text: "Swapped that step. Still a preview." }]);
   }
 
   async function runWorkflow(workflowAction: "accept" | "remove" | "add" | "cancel", extra?: { index?: number; text?: string }) {
@@ -209,7 +418,10 @@ export function AutomatiaClient() {
       return;
     }
     setActionBusy(false);
-    const keep = (notice: string) => setPhase({ name: "ready", plan, request, editing, notice });
+    const keep = (notice: string) => {
+      pushNote(notice.startsWith("Could not") || notice.includes("unexpected") ? "error" : "note", notice);
+      setPhase({ name: "ready", plan, request, editing, notice });
+    };
     if (!result.ok) {
       keep(readableError(result.data, "Could not update the suggestion."));
       return;
@@ -224,19 +436,59 @@ export function AutomatiaClient() {
       return;
     }
     const notice = workflowAction === "accept" ? "Plan accepted. Still a preview — nothing runs." : workflowAction === "cancel" || next.status === "cancelled" ? "Cancelled. Nothing was run." : "";
+    const cancelled = workflowAction === "cancel" || next.status === "cancelled";
     setSwapFor(null);
     setAddText("");
-    setPhase({ name: "ready", plan: next, request, editing: workflowAction === "accept" || next.status === "cancelled" ? false : editing, notice });
+    setPhase({ name: "ready", plan: next, request, editing: workflowAction === "accept" || cancelled ? false : editing, notice });
+    setLog((entries) => {
+      const updated = withPlan(entries, next);
+      if (!notice) return updated;
+      return [...updated, { id: nextId("note"), type: cancelled ? "note" : "note", text: notice }];
+    });
   }
 
   function rememberSession(sessionId: string) {
     setPhase((current) => (current.name === "ready" ? { ...current, plan: { ...current.plan, session_id: sessionId } } : current));
   }
 
+  const loadKind: LoadKind = phase.name === "loading" ? "plan" : waitKind ?? "update";
+  const chatPlan = phase.name === "ready" ? phase.plan : null;
+
+  if (mode === "chat") {
+    return (
+      <ChatView
+        log={log}
+        plan={chatPlan}
+        loading={busy}
+        loadKind={loadKind}
+        elapsed={elapsed}
+        waking={health === "waking"}
+        draft={draft}
+        health={health}
+        swap={{ stepId: swapFor, list: swapList, query: swapQuery, busy: swapBusy, error: swapError, onOpen: (id) => void openSwap(id), onQuery: setSwapQuery, onSearch: searchSwap, onChoose: (tool) => void chooseTool(tool) }}
+        offerBusy={actionBusy}
+        onDraft={setDraft}
+        onSend={(value) => void sendChat(value)}
+        onAnswer={(question, value, display) => void submitAnswer(question, value, display)}
+        onOptional={(stepId, field, value) => void submitOptional(stepId, field, value)}
+        onRun={() => void testRun()}
+        onCancel={cancelPlan}
+        onReset={resetPlan}
+        onExample={() => setDraft(EXAMPLE)}
+        onAcceptOffer={() => void runWorkflow("accept")}
+        onCancelOffer={() => void runWorkflow("cancel")}
+        onMode={setMode}
+      />
+    );
+  }
+
   return (
     <div className="mx-auto grid max-w-6xl gap-6 px-4 py-4 md:px-5 md:py-10 lg:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)] lg:items-start">
       <section>
-        <p className="kicker max-md:hidden">Planning preview</p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="kicker max-md:hidden">Planning preview</p>
+          <ViewToggle mode="cards" onChange={setMode} />
+        </div>
         <h1 className="mt-2 max-w-xl text-balance text-3xl font-bold md:text-5xl">
           Describe it. <span className="hl-chip">Nothing runs.</span>
         </h1>

@@ -3,20 +3,34 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { appBarTitle, isAppPath } from "../components/app-routes";
 import {
+  activeQuestion,
+  answerDisplay,
   approvalLabel,
   asPlan,
   asSwapList,
+  chatFrames,
+  changeMessage,
   connectorLabel,
   dependencyIds,
+  fieldLabel,
   formatArgValue,
+  friendlyBindings,
   isFilledIn,
   isOffer,
+  optionalInitial,
   paramLabel,
   planningLine,
   prefersSuggest,
+  publicHelp,
+  questionPrefill,
+  riskyNote,
+  runViews,
   sessionExpired,
+  summaryStrip,
+  triggerLine,
   upstreamCall,
   type Step,
+  type UiOptionalField,
 } from "./automatia";
 
 const INVOICE = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
@@ -135,11 +149,89 @@ test("automatia is an inner page and its copy does not name a model", () => {
   assert.equal(isAppPath("/automatia"), true);
   assert.equal(appBarTitle("/automatia"), "Automatia");
   const page = readFileSync(new URL("../app/automatia/AutomatiaClient.tsx", import.meta.url), "utf8");
+  const chat = readFileSync(new URL("../app/automatia/chat-view.tsx", import.meta.url), "utf8");
   const route = readFileSync(new URL("../app/api/automatia/route.ts", import.meta.url), "utf8");
-  const combined = `${page}\n${route}`;
+  const combined = `${page}\n${chat}\n${route}`;
   assert.doesNotMatch(combined, /\b(claude|gpt-?[0-9]|gemini|llama|mistral|anthropic|openai|llm|gliner)\b/i);
   assert.match(page, /Nothing runs/);
+  assert.match(page, /useState<"chat" \| "cards">\("chat"\)/);
+  assert.match(chat, /Coming soon/);
+  assert.match(chat, /More options/);
+  assert.match(chat, /data-automatia-composer/);
+  assert.doesNotMatch(chat, /action:\s*"save"/);
   assert.match(route, /AUTOMATIA_API_URL/);
   assert.match(route, /AUTOMATIA_API_KEY/);
   assert.match(route, /X-API-Key/);
+});
+
+test("answer, optional, edit, and run stay on the dry planner", () => {
+  const answer = upstreamCall({ action: "answer", session_id: "abc", step_id: "s5", field: "markdown_text", value: "Hello {trigger.sender}" });
+  assert.deepEqual(answer, { path: "/answer", body: { session_id: "abc", step_id: "s5", field: "markdown_text", value: "Hello {trigger.sender}", include_schema: false } });
+  const optional = upstreamCall({ action: "optional", session_id: "abc", step_id: "s6", field: "location", value: false });
+  assert.deepEqual(optional, { path: "/optional", body: { session_id: "abc", step_id: "s6", field: "location", value: false, include_schema: false } });
+  const edited = upstreamCall({ action: "edit", session_id: "abc", text: " remove the Trello step " });
+  assert.deepEqual(edited, { path: "/edit", body: { session_id: "abc", text: "remove the Trello step", include_schema: false } });
+  const run = upstreamCall({ action: "run", session_id: "abc" });
+  assert.deepEqual(run, { path: "/run", body: { session_id: "abc" } });
+  assert.equal("error" in upstreamCall({ action: "answer", step_id: "s2", field: "spreadsheet_id", value: "x" }), true);
+  assert.equal("error" in upstreamCall({ action: "answer", session_id: "abc", step_id: "s2", field: "spreadsheet_id", value: "  " }), true);
+  assert.equal("error" in upstreamCall({ action: "edit", session_id: "abc", text: "x".repeat(501) }), true);
+  assert.equal("error" in upstreamCall({ action: "run" }), true);
+});
+
+test("ui pieces drive one question, plain labels, and the chat order", () => {
+  const plan = asPlan({
+    session_id: "s",
+    pending: "cards",
+    dry_run: true,
+    next_question: "s5.markdown_text",
+    risky_steps: ["s5", "s1"],
+    steps: [
+      { id: "s1", kind: "trigger", title: "Fetch emails", app: { name: "Gmail" }, depends_on: [], args: {}, missing: [] },
+      { id: "s5", kind: "action", title: "Send message", app: { name: "Slack" }, risky: true, depends_on: [], args: { channel: { value: "finance" } }, missing: [] },
+    ],
+    ui: [
+      { type: "summary", text: "1 trigger and 1 action", trigger_count: 1, action_count: 1, complete: false, steps: [
+        { step_id: "s1", kind: "trigger", status: "complete", title: "Fetch emails", text: "a new email arrives", app: { name: "Gmail", logo: "https://logos.example/gmail" } },
+        { step_id: "s5", kind: "action", status: "needs_input", title: "Send message", app: { name: "Slack" } },
+      ] },
+      { type: "trigger", step_id: "s1", text: "When a new email arrives", app: { name: "Gmail" }, variables: [{ token: "{trigger.sender}", field: "sender", label: "sender of the email", step_id: "s1" }] },
+      { type: "question", id: "s5.markdown_text", step_id: "s5", field: "markdown_text", kind: "text_with_variables", label: "What should the message say?", active: true, suggestion: "New email from {trigger.sender}", variables: [{ token: "{trigger.sender}", field: "sender", label: "sender of the email", step_id: "s1" }] },
+      { type: "optional_fields", step_id: "s5", fields: [{ field: "channel", label: "Which channel?", kind: "text", value: null, default: "finance" }] },
+      { type: "action_card", text: "1 step will change things in your apps", changes_count: 1, risky_steps: ["s5", "s1"], missing_count: 1, ready: false, buttons: [{ id: "test_dry_run", label: "Test run (dry)", enabled: false }, { id: "save", label: "Save automation", enabled: false }] },
+    ],
+  });
+  assert.ok(plan);
+  assert.equal(activeQuestion(plan)?.label, "What should the message say?");
+  assert.equal(questionPrefill(activeQuestion(plan)!), "New email from {trigger.sender}");
+  assert.equal(summaryStrip(plan)?.text, "1 trigger and 1 action");
+  assert.equal(triggerLine(plan), "When a new email arrives");
+  assert.equal(fieldLabel(plan, "s5", "markdown_text"), "What should the message say?");
+  assert.equal(fieldLabel(plan, "s5", "channel"), "Which channel?");
+  assert.equal(answerDisplay("New email from {trigger.sender}", plan), "New email from sender of the email");
+  assert.equal(friendlyBindings("{{s1.sender}}", plan), "sender of the email");
+  assert.equal(publicHelp("Use this for normal LLM-written message content."), null);
+  assert.equal(riskyNote(plan, plan.ui.find((piece) => piece.type === "action_card") as never), "Needs a closer look: Slack · Send message.");
+  const channel = { field: "channel", label: "Which channel?", kind: "text", value: null } as UiOptionalField;
+  assert.equal(optionalInitial(channel), null);
+  assert.equal(optionalInitial({ ...channel, kind: "boolean", value: null }), false);
+  assert.equal(optionalInitial({ ...channel, value: "accounts" }), "accounts");
+  const frames = chatFrames(
+    [
+      { id: "u1", type: "user", text: "Invoice" },
+      { id: "q1", type: "question", question: activeQuestion(plan)! },
+    ],
+    plan,
+    false,
+  );
+  assert.deepEqual(frames.map((frame) => frame.type), ["user", "summary", "trigger", "question"]);
+  assert.equal(frames.find((frame) => frame.type === "question" && frame.locked), undefined);
+  const done = asPlan({ ...plan, next_question: null, ui: plan.ui.map((piece) => piece.type === "question" ? { ...piece, active: false } : piece), edit: { message: "Removed the step “Add card”.", removed: "s4", changed: ["s4"] }, results: [{ step_id: "s1", status: "done", result: { count: 3, name: "item (1)" } }] });
+  assert.ok(done);
+  assert.equal(activeQuestion(done), null);
+  assert.equal(changeMessage(done), "Removed the step “Add card”.");
+  assert.equal(runViews(done)[0]?.line, "3 sample items. Nothing was sent.");
+  assert.equal(runViews(done)[0]?.app, "Gmail");
+  const after = chatFrames([{ id: "u1", type: "user", text: "Invoice" }, { id: "r1", type: "run", results: runViews(done) }], done, true);
+  assert.deepEqual(after.map((frame) => frame.type), ["user", "summary", "trigger", "action", "run", "typing"]);
 });
