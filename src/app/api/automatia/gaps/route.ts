@@ -1,0 +1,66 @@
+import { askForField, fieldGaps, normalizeListedTool, type ListedTool } from "@/lib/automatia-live";
+import { getSession } from "@/lib/session";
+import { toolkitComposioSlug } from "@/lib/toolkits";
+
+export const maxDuration = 60;
+
+const headers = { "cache-control": "no-store" };
+
+export async function POST(request: Request) {
+  const session = await getSession();
+  if (!session?.user?.id) return Response.json({ error: "Sign in to continue." }, { status: 401, headers });
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ gaps: [] }, { headers });
+  }
+  const steps = parseSteps(body);
+  const gaps = [];
+  for (const step of steps) {
+    const required = step.tool && process.env.COMPOSIO_API_KEY ? await requiredFields(step.tool) : [];
+    for (const gap of fieldGaps({ args: step.args, required, missing: step.missing })) {
+      gaps.push({
+        step_id: step.id,
+        field: gap.field,
+        pick: gap.pick,
+        label: askForField(gap.field, step.appName),
+        app: { slug: step.appSlug, name: step.appName },
+      });
+      if (gaps.length >= 8) return Response.json({ gaps }, { headers });
+    }
+  }
+  return Response.json({ gaps }, { headers });
+}
+
+async function requiredFields(tool: string): Promise<string[]> {
+  try {
+    const { Composio } = await import("@composio/core");
+    const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+    const raw = (await composio.tools.getRawComposioTools({ tools: [tool] })) as unknown;
+    const list = Array.isArray(raw) ? raw : [];
+    const found = list.map((item) => normalizeListedTool(item)).find((item): item is ListedTool => item?.slug === tool) ?? normalizeListedTool(list[0]);
+    return found?.required ?? [];
+  } catch {
+    return [];
+  }
+}
+
+function parseSteps(body: unknown): { id: string; tool: string | null; appName: string; appSlug: string; args: Record<string, unknown>; missing: string[] }[] {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return [];
+  const steps = (body as { steps?: unknown }).steps;
+  if (!Array.isArray(steps)) return [];
+  return steps.flatMap((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const raw = item as { id?: unknown; tool?: unknown; app?: { name?: unknown; slug?: unknown }; args?: unknown; missing?: unknown };
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    if (!id) return [];
+    const name = typeof raw.app?.name === "string" ? raw.app.name.trim().slice(0, 80) : "that app";
+    const slugRaw = typeof raw.app?.slug === "string" ? raw.app.slug.trim().toLowerCase() : "";
+    const appSlug = /^[a-z0-9_]{1,64}$/.test(slugRaw) ? slugRaw : toolkitComposioSlug(name);
+    const args = raw.args && typeof raw.args === "object" && !Array.isArray(raw.args) ? (raw.args as Record<string, unknown>) : {};
+    const missing = Array.isArray(raw.missing) ? raw.missing.filter((field): field is string => typeof field === "string").slice(0, 12) : [];
+    const tool = typeof raw.tool === "string" && raw.tool.trim() ? raw.tool.trim() : null;
+    return [{ id, tool, appName: name, appSlug, args, missing }];
+  }).slice(0, 12);
+}

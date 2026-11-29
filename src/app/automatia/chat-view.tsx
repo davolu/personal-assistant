@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { SUPPORTED_TOOLKITS, toolkitComposioSlug, toolkitLogo } from "@/lib/toolkits";
-import { approvalRowsFromPlan, isIdField } from "@/lib/automatia-live";
+import { approvalRowsFromPlan, confirmLine, contentChip, isIdField } from "@/lib/automatia-live";
 import {
   actionCard,
   answerParts,
@@ -33,12 +33,12 @@ import {
   publicHelp,
   questionPrefill,
   riskyNote,
-  triggerHonesty,
   unavailableLine,
   wantsPicker,
   type AppSuggestion,
   type ChatContext,
   type ChatLogEntry,
+  type FieldAsk,
   type ComposerPart,
   type Plan,
   type PlanApp,
@@ -93,6 +93,9 @@ export function ChatView({
   onAcceptOffer,
   onCancelOffer,
   onConnect,
+  onGap,
+  onFix,
+  onAgain,
 }: {
   log: ChatLogEntry[];
   plan: Plan | null;
@@ -118,6 +121,9 @@ export function ChatView({
   onAcceptOffer: () => void;
   onCancelOffer: () => void;
   onConnect: (app: PlanApp) => void;
+  onGap: (value: string, display: string) => void;
+  onFix: (value: string, display: string) => void;
+  onAgain: () => void;
 }) {
   const [openStep, setOpenStep] = useState<string | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -183,7 +189,7 @@ export function ChatView({
                 <Speech text={frame.text} />
                 {index === frames.findIndex((item) => item.type === "assistant") && plan && plan.steps.length > 0 && (
                   <button type="button" className="self-start text-sm font-semibold text-accent-dark" onClick={() => setOpenStep(plan.steps[0]?.id || null)}>
-                    See the steps
+                    Details
                   </button>
                 )}
                 {plan && isOffer(plan) && !blocksSteps(plan) && index === frames.findIndex((item) => item.type === "assistant") && (
@@ -208,12 +214,19 @@ export function ChatView({
           if (frame.type === "change") return <ChangeBubble key={`change-${index}`} text={frame.text} />;
           if (frame.type === "error") return <ErrorBubble key={`error-${index}`} text={frame.text} />;
           if (frame.type === "note") return <NoteBubble key={`note-${index}`} text={frame.text} />;
-          if (frame.type === "progress") return <ProgressBubble key={`progress-${index}`} text={frame.text} status={frame.status} />;
-          if (frame.type === "action" && plan) {
-            return <ActionBubble key="action" plan={plan} busy={loading || offerBusy} onReview={onReview} onCancel={onCancel} onOpenSteps={setOpenStep} />;
+          if (frame.type === "progress") return <ProgressBubble key={`progress-${index}`} text={frame.text} status={frame.status} items={frame.items} link={frame.link} />;
+          if ((frame.type === "action" || frame.type === "approve") && plan) {
+            return <ConfirmBubble key="confirm" plan={plan} text={context?.confirmText} busy={loading || offerBusy} onRun={onRun} onCancel={frame.type === "approve" ? onCloseReview : onCancel} />;
           }
-          if (frame.type === "approve" && plan) {
-            return <ApproveBubble key="approve" plan={plan} busy={loading || offerBusy} onRun={onRun} onBack={onCloseReview} />;
+          if (frame.type === "gap") return <AskBubble key={`gap-${frame.ask.stepId}-${frame.ask.field}`} ask={frame.ask} plan={plan} disabled={loading} onAnswer={onGap} />;
+          if (frame.type === "fix") return <AskBubble key={`fix-${frame.ask.stepId}-${frame.ask.field}`} ask={frame.ask} plan={plan} disabled={loading} onAnswer={onFix} prompt={frame.ask.label} />;
+          if (frame.type === "followup") {
+            return (
+              <div key="followup" className="flex flex-wrap gap-2">
+                <button type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink" onClick={onAgain}>Run again</button>
+                <button type="button" className="min-h-11 rounded-full bg-panel px-3 text-sm font-semibold ring-1 ring-line" onClick={onReset}>New chat</button>
+              </div>
+            );
           }
           if (frame.type === "run") return <RunReplay key={`run-${index}`} results={frame.results} />;
           if (frame.type === "typing") return <TypingBubble key="typing" kind={loadKind} elapsed={elapsed} waking={waking} />;
@@ -605,7 +618,7 @@ function QuestionControl({
   plan: Plan | null;
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
 }) {
-  const suggestion = plainSuggestion(question);
+  const suggestion = plainSuggestion(question) || contentChip(plan?.request ?? "", question.field);
   if (isObjectQuestion(question)) {
     return <ObjectAnswer question={question} variables={variables} suggestion={suggestion} disabled={disabled} plan={plan} onAnswer={onAnswer} />;
   }
@@ -681,17 +694,6 @@ function TextAnswer({
   const field = useRef<HTMLTextAreaElement>(null);
   const id = useId();
   useEffect(() => setValue(initial), [initial]);
-  function insert(token: string) {
-    const node = field.current;
-    const start = node?.selectionStart ?? value.length;
-    const end = node?.selectionEnd ?? value.length;
-    const next = insertToken(value, start, end, token);
-    setValue(next.value);
-    requestAnimationFrame(() => {
-      node?.focus();
-      node?.setSelectionRange(next.caret, next.caret);
-    });
-  }
   return (
     <form
       className="mt-3"
@@ -703,50 +705,63 @@ function TextAnswer({
       <label className="sr-only" htmlFor={id}>
         Your answer
       </label>
-      <textarea id={id} ref={field} value={value} rows={2} disabled={disabled} onChange={(event) => setValue(event.target.value)} className="w-full resize-y rounded-2xl border border-line bg-ground px-3 py-2 text-base outline-none focus-visible:border-ink disabled:opacity-60" />
-      {variables.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-2 px-0.5">
-          {variables.map((variable) => (
-            <button key={variable.token} type="button" className="shrink-0 rounded-full bg-accent-soft px-3 py-2 text-xs font-semibold text-accent-dark disabled:opacity-60" disabled={disabled} onClick={() => insert(variable.token)}>
-              {variable.label}
-            </button>
-          ))}
-        </div>
-      )}
-      <div className="mt-2 flex items-center gap-2">
+      <div className="mt-2 flex flex-wrap gap-2">
         {suggestion && (
-          <button type="button" className="grid size-11 place-items-center rounded-full bg-green text-lg font-bold text-ink disabled:opacity-60" aria-label="Use the suggestion" disabled={disabled} onClick={onAccept}>
-            ✓
+          <button type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={onAccept}>
+            {suggestion}
           </button>
         )}
-        <button type="submit" className="btn-ink disabled:opacity-60" disabled={disabled || !value.trim()}>
-          Send
-        </button>
+        {variables.map((variable) => (
+          <button key={variable.token} type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => onCommit(variable.token)}>
+            {variable.label}
+          </button>
+        ))}
       </div>
+      <textarea id={id} ref={field} value={value} rows={2} disabled={disabled} onChange={(event) => setValue(event.target.value)} placeholder="Or type it" className="mt-2 w-full resize-y rounded-2xl border border-line bg-ground px-3 py-2 text-base outline-none focus-visible:border-ink disabled:opacity-60" />
+      <button type="submit" className="btn-ink mt-2 disabled:opacity-60" disabled={disabled || !value.trim()}>
+        Send
+      </button>
     </form>
   );
 }
 
 function DateAnswer({ disabled, onCommit }: { disabled: boolean; onCommit: (value: string) => void }) {
   const [value, setValue] = useState("");
+  const [open, setOpen] = useState(false);
   const id = useId();
+  const today = new Date();
+  const chips = [
+    { label: "Today", value: isoDate(today) },
+    { label: "Tomorrow", value: isoDate(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1)) },
+    { label: "Next week", value: isoDate(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 7)) },
+  ];
   return (
-    <form
-      className="mt-3 flex flex-col gap-2 sm:flex-row"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (value) onCommit(value);
-      }}
-    >
-      <label className="sr-only" htmlFor={id}>
-        Date
-      </label>
-      <input id={id} type="date" value={value} disabled={disabled} onChange={(event) => setValue(event.target.value)} className="min-h-11 w-full rounded-full border border-line bg-ground px-4 text-base outline-none focus-visible:border-ink" />
-      <button type="submit" className="btn-ink disabled:opacity-60" disabled={disabled || !value}>
-        Use this
-      </button>
-    </form>
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap gap-2">
+        {chips.map((chip) => (
+          <button key={chip.label} type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => onCommit(chip.value)}>
+            {chip.label}
+          </button>
+        ))}
+        <button type="button" className="min-h-11 rounded-full bg-panel px-3 text-sm font-semibold ring-1 ring-line" disabled={disabled} onClick={() => setOpen((current) => !current)}>
+          Pick a date
+        </button>
+      </div>
+      {open && (
+        <form className="flex flex-col gap-2 sm:flex-row" onSubmit={(event) => { event.preventDefault(); if (value) onCommit(value); }}>
+          <label className="sr-only" htmlFor={id}>Date</label>
+          <input id={id} type="date" value={value} disabled={disabled} onChange={(event) => setValue(event.target.value)} className="min-h-11 w-full rounded-full border border-line bg-ground px-4 text-base outline-none focus-visible:border-ink" />
+          <button type="submit" className="btn-ink disabled:opacity-60" disabled={disabled || !value}>Use this</button>
+        </form>
+      )}
+    </div>
   );
+}
+
+function isoDate(date: Date): string {
+  const month = `${date.getMonth() + 1}`.padStart(2, "0");
+  const day = `${date.getDate()}`.padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
 }
 
 function NumberAnswer({ disabled, onCommit }: { disabled: boolean; onCommit: (value: number) => void }) {
@@ -787,78 +802,84 @@ function BooleanAnswer({ disabled, onCommit }: { disabled: boolean; onCommit: (v
   );
 }
 
-function canRun(plan: Plan): boolean {
-  const card = actionCard(plan);
-  if (!card) return plan.steps.length > 0;
-  if (card.ready || card.missing_count === 0) return true;
-  return card.buttons.some((button) => (button.id === "test_dry_run" || button.id === "run") && button.enabled);
-}
-
-function ActionBubble({ plan, busy, onReview, onCancel, onOpenSteps }: { plan: Plan; busy: boolean; onReview: () => void; onCancel: () => void; onOpenSteps: (stepId: string) => void }) {
-  const card = actionCard(plan);
-  const risk = card ? riskyNote(plan, card) : null;
-  const ready = canRun(plan);
-  return (
-    <div className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
-      <Speech text="Ready when you are." />
-      {risk && <p className="rounded-2xl bg-gold-soft px-3 py-2 text-sm font-medium text-gold">{risk}</p>}
-      <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn-ink disabled:opacity-50" disabled={busy || !ready} onClick={onReview}>
-          Run
-        </button>
-        <button type="button" className="btn-ghost disabled:opacity-50" disabled title="Saving is coming soon">
-          Save automation
-        </button>
-        <button type="button" className="btn-ghost disabled:opacity-50" disabled={busy} onClick={onCancel}>
-          Not now
-        </button>
-      </div>
-      <p className="text-sm font-medium text-muted">Coming soon. Nothing will be saved yet.</p>
-      <button type="button" className="self-start text-sm font-semibold text-accent-dark" onClick={() => onOpenSteps(plan.steps[0]?.id || "")}>
-        See the steps
-      </button>
-    </div>
-  );
-}
-
-function ApproveBubble({ plan, busy, onRun, onBack }: { plan: Plan; busy: boolean; onRun: (approvedIds: string[]) => void; onBack: () => void }) {
-  const rows = approvalRowsFromPlan(plan);
-  const changes = rows.filter((row) => row.changes);
-  const [checked, setChecked] = useState<Record<string, boolean>>({});
-  const ready = changes.every((row) => checked[row.id]);
+function ConfirmBubble({ plan, text, busy, onRun, onCancel }: { plan: Plan; text?: string; busy: boolean; onRun: (approvedIds: string[]) => void; onCancel: () => void }) {
+  const ids = approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id);
+  const line = text?.trim() || confirmFromPlan(plan);
   return (
     <div data-approve className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
-      <Speech text="Here's what I'll do. I won't start until you approve it." />
-      <ul className="space-y-1 px-1 text-sm">
-        {rows.map((row) => (
-          <li key={row.id}>
-            {row.app} · {row.title}
-            {row.changes ? " · this changes things" : ""}
-          </li>
-        ))}
-      </ul>
-      {changes.map((row) => (
-        <label key={row.id} className="flex min-h-11 items-center gap-2 text-sm font-semibold">
-          <input type="checkbox" className="size-4" checked={checked[row.id] === true} onChange={(event) => setChecked((current) => ({ ...current, [row.id]: event.target.checked }))} />
-          Approve {row.app}: {row.title}
-        </label>
-      ))}
-      <p className="text-sm text-muted">{triggerHonesty()}</p>
+      <Speech text={line} />
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn-ink disabled:opacity-50" disabled={busy || !ready} onClick={() => onRun(changes.map((row) => row.id))}>
-          Run
+        <button type="button" className="btn-ink disabled:opacity-50" disabled={busy} onClick={() => onRun(ids)}>
+          Approve & run
         </button>
-        <button type="button" className="btn-ghost" disabled={busy} onClick={onBack}>
-          Back
+        <button type="button" className="btn-ghost disabled:opacity-50" disabled={busy} onClick={onCancel}>
+          Cancel
         </button>
       </div>
     </div>
   );
 }
 
-function ProgressBubble({ text, status }: { text: string; status: "running" | "done" | "failed" }) {
-  if (status === "failed") return <ErrorBubble text={text} />;
-  return <Speech text={text} />;
+function confirmFromPlan(plan: Plan): string {
+  return confirmLine(
+    plan.steps.map((step) => ({
+      appName: step.app?.name?.trim() || "that app",
+      title: step.title?.trim() || "do this",
+      tool: step.tool,
+      values: Object.entries(step.args).flatMap(([field, arg]) => {
+        const display = typeof arg.value === "string" ? arg.value : typeof arg.value === "number" ? String(arg.value) : "";
+        return display ? [{ field, display }] : [];
+      }),
+    })),
+    false,
+  );
+}
+
+function AskBubble({ ask, plan, disabled, prompt, onAnswer }: { ask: FieldAsk; plan: Plan | null; disabled: boolean; prompt?: string; onAnswer: (value: string, display: string) => void }) {
+  const question: UiQuestion = {
+    type: "question",
+    id: `${ask.stepId}.${ask.field}`,
+    step_id: ask.stepId,
+    field: ask.field,
+    kind: ask.pick ? "text" : "text",
+    label: prompt || ask.label,
+    app: ask.appName,
+    options: [],
+    variables: plan ? planVariables(plan) : [],
+    subfields: [],
+    active: true,
+  };
+  const toolkit = { slug: ask.appSlug, name: ask.appName, logo: ask.logo };
+  return (
+    <div data-question-card className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
+      <Speech text={prompt || ask.label} />
+      {ask.pick ? (
+        <PickAnswer question={question} toolkit={toolkit} variables={[]} suggestion="" disabled={disabled} onAnswer={(_question, value, display) => onAnswer(typeof value === "string" ? value : display, display)} />
+      ) : (
+        <TextAnswer initial="" variables={question.variables} suggestion="" disabled={disabled} onCommit={(value) => onAnswer(value, value)} onAccept={() => undefined} />
+      )}
+    </div>
+  );
+}
+
+function ProgressBubble({ text, status, items, link }: { text: string; status: "running" | "done" | "failed"; items?: { title: string; subtitle: string }[]; link?: string | null }) {
+  if (status === "failed" && !(items && items.length)) return <ErrorBubble text={text} />;
+  return (
+    <div className={`flex flex-col gap-2 ${BUBBLE}`}>
+      <Speech text={text} />
+      {items?.map((item) => (
+        <div key={`${item.title}-${item.subtitle}`} className="rounded-2xl bg-panel px-3 py-2 ring-1 ring-line">
+          <p className="font-semibold">{item.title}</p>
+          {item.subtitle && <p className="text-sm text-muted">{item.subtitle}</p>}
+        </div>
+      ))}
+      {link && (
+        <a className="self-start text-sm font-semibold text-accent-dark" href={link} target="_blank" rel="noreferrer">
+          Open it
+        </a>
+      )}
+    </div>
+  );
 }
 
 function PickAnswer({

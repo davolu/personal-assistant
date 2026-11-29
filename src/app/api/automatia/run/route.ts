@@ -17,7 +17,9 @@ export async function POST(request: Request) {
     return Response.json({ error: "Send the request as JSON." }, { status: 400, headers: jsonHeaders });
   }
   const parsed = parseLiveRun(body);
-  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400, headers: jsonHeaders });
+  if (!parsed.ok) return Response.json({ error: parsed.error, field: parsed.field, step_id: parsed.step_id }, { status: parsed.field ? 422 : 400, headers: jsonHeaders });
+  const listener = Boolean(body && typeof body === "object" && (body as { listener?: unknown }).listener === true);
+  const prior = body && typeof body === "object" && (body as { prior?: unknown }).prior && typeof (body as { prior?: unknown }).prior === "object" ? ((body as { prior: Record<string, unknown> }).prior) : {};
   const userId = session.user.id;
   const allowed = await admit(userId);
   if (!allowed.ok) return Response.json({ error: allowed.message }, { status: 429, headers: jsonHeaders });
@@ -40,9 +42,9 @@ export async function POST(request: Request) {
           } catch (error) {
             return { ok: false, error: publicRunError(error) };
           }
-        }, emit);
+        }, emit, { listener, startAt: parsed.startAt, prior });
       } catch {
-        emit({ type: "step", step_id: "run", status: "failed", text: "That step didn't go through. Nothing after it ran." });
+        emit({ type: "step", step_id: "run", status: "failed", text: "That step didn't go through.", items: [], link: null, field: null });
       } finally {
         controller.close();
       }

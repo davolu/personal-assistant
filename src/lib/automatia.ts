@@ -376,10 +376,25 @@ export type AppConnectionStatus = "connected" | "needed" | "unavailable" | "pend
 
 export type AppConnection = { slug: string; name: string; status: AppConnectionStatus };
 
+export type FieldAsk = {
+  stepId: string;
+  field: string;
+  label: string;
+  pick: boolean;
+  appName: string;
+  appSlug: string;
+  logo: string | null;
+};
+
 export type ChatContext = {
   connections?: AppConnection[];
   approving?: boolean;
   stepRunning?: boolean;
+  /** ready shows the old confirmation path only when unset. gaps, confirm, run, done, and fix hide it. */
+  stage?: "ready" | "gaps" | "confirm" | "run" | "done" | "fix";
+  confirmText?: string;
+  gap?: FieldAsk | null;
+  fix?: FieldAsk | null;
 };
 
 export type PlanApp = { slug: string; name: string; logo: string | null };
@@ -392,7 +407,7 @@ export type ChatLogEntry =
   | { id: string; type: "error"; text: string }
   | { id: string; type: "note"; text: string }
   | { id: string; type: "run"; results: RunView[] }
-  | { id: string; type: "progress"; stepId: string; text: string; status: "running" | "done" | "failed" };
+  | { id: string; type: "progress"; stepId: string; text: string; status: "running" | "done" | "failed"; items?: { title: string; subtitle: string }[]; link?: string | null };
 
 export type ChatFrame =
   | { type: "user"; text: string; small?: boolean }
@@ -403,7 +418,10 @@ export type ChatFrame =
   | { type: "action" }
   | { type: "approve" }
   | { type: "run"; results: RunView[] }
-  | { type: "progress"; text: string; status: "running" | "done" | "failed" }
+  | { type: "progress"; text: string; status: "running" | "done" | "failed"; items?: { title: string; subtitle: string }[]; link?: string | null }
+  | { type: "followup" }
+  | { type: "gap"; ask: FieldAsk }
+  | { type: "fix"; ask: FieldAsk }
   | { type: "error"; text: string }
   | { type: "note"; text: string }
   | { type: "typing" };
@@ -769,7 +787,10 @@ export function assistantOpening(plan: Plan): string {
   const action = summaryStrip(plan)?.steps.find((step) => step.kind !== "trigger");
   const name = action?.app?.name?.trim();
   const title = action?.title?.trim();
-  if (name && title) return `Got it. I'll ${title.charAt(0).toLowerCase()}${title.slice(1)} in ${name}.`;
+  if (name && title) {
+    const action = /^send message$/i.test(title) ? "send a message" : `${title.charAt(0).toLowerCase()}${title.slice(1)}`;
+    return `Got it. I'll ${action} in ${name}.`;
+  }
   return "Got it. I'll set this up, then ask before anything runs.";
 }
 
@@ -794,10 +815,6 @@ export function signedOutLine(name: string): string {
 
 export function connectedLine(name: string): string {
   return `${name} is connected.`;
-}
-
-export function triggerHonesty(): string {
-  return "Live triggers aren't on yet. I'll check once for the latest matching items.";
 }
 
 export function wantsPicker(question: UiQuestion): boolean {
@@ -854,7 +871,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
       continue;
     }
     if (entry.type === "progress") {
-      frames.push({ type: "progress", text: entry.text, status: entry.status });
+      frames.push({ type: "progress", text: entry.text, status: entry.status, items: entry.items, link: entry.link });
       continue;
     }
     if (entry.type === "user") {
@@ -885,13 +902,16 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
   }
   if (plan && !placed && !hasAssistant) frames.push({ type: "assistant", text: plan.steps.length > 0 ? assistantOpening(plan) : blockedMessage(plan) });
   const cancelled = plan?.status === "cancelled";
-  if (plan && !active && !cancelled && !blocksSteps(plan)) {
-    const gate = connectFrameForRun(plan, context?.connections);
-    if (gate) frames.push(gate);
-    else if (context?.approving) frames.push({ type: "approve" });
-    else frames.push({ type: "action" });
-  }
+  const holdCard = context?.stage === "gaps" || context?.stage === "confirm" || context?.stage === "run" || context?.stage === "done" || context?.stage === "fix";
+  const gate = plan && !active && !cancelled && !blocksSteps(plan) ? connectFrameForRun(plan, context?.connections) : null;
+  const showGate = Boolean(gate) && context?.stage !== "run" && context?.stage !== "done" && context?.stage !== "fix";
+  if (showGate && gate) frames.push(gate);
+  else if (plan && !active && !cancelled && !blocksSteps(plan) && !holdCard) frames.push({ type: "action" });
+  else if (plan && !active && !cancelled && !blocksSteps(plan) && (context?.stage === "confirm" || context?.approving) && !showGate) frames.push({ type: "approve" });
   frames.push(...runs);
+  if (context?.fix) frames.push({ type: "fix", ask: context.fix });
+  else if (context?.gap && !showGate) frames.push({ type: "gap", ask: context.gap });
+  if (context?.stage === "done") frames.push({ type: "followup" });
   if (loading && !context?.stepRunning) frames.push({ type: "typing" });
   return frames;
 }
