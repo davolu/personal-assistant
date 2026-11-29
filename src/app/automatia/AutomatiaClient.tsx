@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { assistantOpening, connectedLine, planApps, publicPlannerError, prefersSuggest, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
+import { assistantOpening, connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
 
 const EXAMPLE = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
@@ -174,7 +174,8 @@ export function AutomatiaClient() {
   async function sendChat(raw: string, apps: string[] = []) {
     const next = raw.trim();
     if (!next || busy) return;
-    if (!plan?.session_id) {
+    const finished = stage === "done";
+    if (!plan?.session_id || finished || !isPlanEdit(next)) {
       setDraft("");
       await startPlan(next, apps);
       return;

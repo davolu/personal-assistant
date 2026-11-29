@@ -293,6 +293,23 @@ export function prepareStepArgs(step: Pick<LiveStep, "tool" | "title" | "text" |
   return args;
 }
 
+export function needsRowFollowUp(steps: { tool?: string | null; title?: string }[], request: string): boolean {
+  if (!/\b(add|save|put|append|write|copy)\b/i.test(request)) return false;
+  return steps.some((step) => isCreate(step)) && !steps.some((step) => isRowWrite(step));
+}
+
+export function chooseAppendTool(tools: ListedTool[]): ListedTool | null {
+  const eligible = tools.filter((tool) => /APPEND|ADD_ROW|VALUES_UPDATE|BATCH_UPDATE|INSERT_ROW/.test(tool.slug.toUpperCase()) && classifyEffect(tool.slug) !== "read");
+  const rank = (slug: string) => {
+    const name = slug.toUpperCase();
+    if (/VALUES_APPEND|APPEND_VALUES|ADD_ROW/.test(name)) return 0;
+    if (/APPEND/.test(name)) return 1;
+    if (/VALUES_UPDATE|BATCH_UPDATE/.test(name)) return 2;
+    return 3;
+  };
+  return eligible.sort((a, b) => rank(a.slug) - rank(b.slug) || a.slug.localeCompare(b.slug))[0] ?? null;
+}
+
 export function chooseCreateTool(tools: ListedTool[], field: string): ListedTool | null {
   const nouns = hintTokens(field, "", null);
   const eligible = tools.filter((tool) => /(^|_)CREATE(_|$)/.test(tool.slug.toUpperCase()) && classifyEffect(tool.slug) !== "read");
@@ -710,7 +727,7 @@ export async function runLiveSteps(
   steps: LiveStep[],
   execute: (tool: string, args: Record<string, unknown>) => Promise<ToolOutcome>,
   emit: (event: RunEvent) => void,
-  options?: { listener?: boolean; startAt?: string | null; prior?: Record<string, unknown>; request?: string },
+  options?: { listener?: boolean; startAt?: string | null; prior?: Record<string, unknown>; request?: string; followUp?: (args: Record<string, unknown>) => Promise<ToolOutcome> },
 ): Promise<void> {
   const outputs: Record<string, unknown> = { ...(options?.prior ?? {}) };
   let started = !options?.startAt;
@@ -733,7 +750,7 @@ export async function runLiveSteps(
       emit({ type: "step", step_id: step.id, status: "failed", text: "That step didn't go through.", items: [], link: null, field: null });
       return;
     }
-    logAutomatia("run", "step_args", { tool: step.tool, rows: gridRows(args.values), range: text(args.range).slice(0, 40), title: text(args.title || args.name).slice(0, 80), query: text(args.query || args.q).slice(0, 40) });
+    logAutomatia("run", "step_args", { tool: step.tool, rows: gridRows(args.values), range: text(args.range).slice(0, 40), title: text(args.title || args.name).slice(0, 80), query: text(args.query || args.q).slice(0, 60), limit: typeof args.max_results === "number" ? args.max_results : typeof args.maxResults === "number" ? args.maxResults : -1 });
     const result = await execute(step.tool, args);
     if (!result.ok) {
       const explained = explainFailure(result.error, { appName: step.appName, args });
@@ -750,6 +767,26 @@ export async function runLiveSteps(
     }
     emit({ type: "step", step_id: step.id, status: "done", text: shown.text, items: shown.items, link: shown.link, field: null, data: result.data ?? {} });
   }
+  if (options?.followUp && needsRowFollowUp(steps, options.request ?? "")) {
+    const records = latestRecords(outputs);
+    const created = createdResource(outputs);
+    if (records.length && created.spreadsheetId) {
+      const args = { spreadsheet_id: created.spreadsheetId, range: `${created.sheetTitle || "Sheet1"}!A1`, values: coerceArg("values", records) };
+      emit({ type: "step", step_id: "rows", status: "running", text: "Adding the rows…", items: [], link: null, field: null });
+      const added = await options.followUp(args);
+      if (!added.ok) {
+        emit({ type: "step", step_id: "rows", status: "failed", text: "I couldn't add those rows.", items: [], link: null, field: null });
+        return;
+      }
+      const shown = resultCopy({ appName: "the sheet", title: "Add rows", tool: "VALUES_APPEND", kind: "action" }, added.data);
+      const count = confirmedRowCount(added.data);
+      if (count === null || count <= 0) {
+        emit({ type: "step", step_id: "rows", status: "failed", text: shown.text, items: [], link: shown.link, field: null });
+        return;
+      }
+      emit({ type: "step", step_id: "rows", status: "done", text: shown.text, items: [], link: shown.link, field: null, data: added.data ?? {} });
+    }
+  }
   emit({ type: "done" });
 }
 
@@ -764,8 +801,9 @@ function isRowWrite(step: { tool?: string | null; title?: string }): boolean {
 }
 
 function wantsSubjectQuery(request: string, step: { tool?: string | null; title?: string; text?: string }): boolean {
-  if (!/\btitled\b/i.test(request) || !/\b(e-?mails?|messages?|inbox)\b/i.test(request)) return false;
-  return /\b(e-?mails?|messages?|inbox|fetch|search|list)\b/i.test(`${step.tool ?? ""} ${step.title ?? ""} ${step.text ?? ""}`);
+  if (!titledQuery(request) || !/\b(e-?mails?|messages?|inbox)\b/i.test(request)) return false;
+  const blob = `${step.tool ?? ""} ${step.title ?? ""} ${step.text ?? ""}`.replace(/[_-]+/g, " ");
+  return /\b(e-?mails?|messages?|inbox|fetch|search|list)\b/i.test(blob);
 }
 
 function applySubjectQuery(args: Record<string, unknown>, request: string) {
@@ -773,14 +811,20 @@ function applySubjectQuery(args: Record<string, unknown>, request: string) {
   if (!query) return;
   const key = ["query", "q", "search", "search_query"].find((name) => name in args) ?? "query";
   if (!/subject:/i.test(text(args[key]))) args[key] = query;
-  const limitKey = ["max_results", "maxResults", "limit", "page_size", "pageSize"].find((name) => name in args);
-  if (!limitKey) args.max_results = 25;
-  else if (typeof args[limitKey] === "number" && (args[limitKey] as number) < 25) args[limitKey] = 25;
+  for (const name of ["max_results", "maxResults", "limit", "page_size", "pageSize"]) {
+    if (!(name in args) || (typeof args[name] === "number" && (args[name] as number) < 25)) args[name] = 25;
+  }
+}
+
+function isPlaceholderTitle(value: unknown): boolean {
+  const cleaned = text(value).toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return true;
+  return /^(untitled|new|spreadsheet|sheet|document|doc|file|page|item)( (spreadsheet|sheet|document|doc|file|page|item))?$/.test(cleaned);
 }
 
 function nameCreated(args: Record<string, unknown>, request: string) {
   const name = resourceName(request, "spreadsheet");
-  const blank = (value: unknown) => !text(value).trim() || /untitled/i.test(text(value));
+  const blank = (value: unknown) => isPlaceholderTitle(value);
   if ("title" in args) {
     if (blank(args.title)) args.title = name;
   } else if ("name" in args) {

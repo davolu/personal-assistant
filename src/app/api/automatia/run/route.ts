@@ -1,4 +1,4 @@
-import { allowAnotherRun, parseLiveRun, publicRunError, rememberedRuns, rememberRun, runLiveSteps, slugBag, type RunEvent } from "@/lib/automatia-live";
+import { allowAnotherRun, chooseAppendTool, logAutomatia, normalizeListedTool, parseLiveRun, publicRunError, rememberedRuns, rememberRun, runLiveSteps, slugBag, type ListedTool, type RunEvent } from "@/lib/automatia-live";
 import { connectionSnapshot } from "@/lib/connection-status";
 import { createComposioProvider } from "@/lib/composio-provider";
 import { getSession } from "@/lib/session";
@@ -43,7 +43,29 @@ export async function POST(request: Request) {
           } catch (error) {
             return { ok: false, error: publicRunError(error) };
           }
-        }, emit, { listener, startAt: parsed.startAt, prior, request: requestText });
+        }, emit, {
+          listener,
+          startAt: parsed.startAt,
+          prior,
+          request: requestText,
+          followUp: async (args) => {
+            const create = parsed.steps.find((step) => step.tool && /_CREATE_/.test(step.tool));
+            const toolkit = (create?.tool ?? "").split("_")[0]?.toLowerCase() ?? "";
+            const tool = toolkit ? chooseAppendTool(await listToolkitTools(toolkit)) : null;
+            if (!tool) {
+              logAutomatia("run", "no_append_tool", { toolkit });
+              return { ok: false, error: "No way to add the rows." };
+            }
+            logAutomatia("run", "follow_up", { tool: tool.slug, rows: Array.isArray(args.values) ? args.values.length : 0, range: typeof args.range === "string" ? args.range.slice(0, 40) : "" });
+            try {
+              const outcome = await provider.call(userId, tool.slug, args);
+              if (!outcome.ok || outcome.error) return { ok: false, error: outcome.error?.message || "That step didn't go through." };
+              return { ok: true, data: outcome.data };
+            } catch (error) {
+              return { ok: false, error: publicRunError(error) };
+            }
+          },
+        });
       } catch {
         emit({ type: "step", step_id: "run", status: "failed", text: "That step didn't go through.", items: [], link: null, field: null });
       } finally {
@@ -58,6 +80,18 @@ export async function POST(request: Request) {
       "x-accel-buffering": "no",
     },
   });
+}
+
+async function listToolkitTools(toolkit: string): Promise<ListedTool[]> {
+  try {
+    const { Composio } = await import("@composio/core");
+    const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+    const raw = (await composio.tools.getRawComposioTools({ toolkits: [toolkit], limit: 40 })) as unknown;
+    const list = Array.isArray(raw) ? raw : [];
+    return list.map((item) => normalizeListedTool(item)).filter((item): item is ListedTool => item !== null);
+  } catch {
+    return [];
+  }
 }
 
 async function admit(userId: string): Promise<{ ok: true } | { ok: false; message: string }> {
