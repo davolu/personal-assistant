@@ -6,7 +6,9 @@ import {
   activeQuestion,
   answerParts,
   answerDisplay,
+  cleanAppSlugs,
   insertToken,
+  matchApps,
   publicPlannerError,
   approvalLabel,
   asPlan,
@@ -161,10 +163,26 @@ test("automatia is an inner page and its copy does not name a model", () => {
   assert.match(chat, /Coming soon/);
   assert.match(chat, /More options/);
   assert.match(chat, /data-automatia-composer/);
+  assert.match(chat, /Type a message…/);
+  assert.doesNotMatch(chat, /skip Trello/);
   assert.doesNotMatch(chat, /action:\s*"save"/);
   assert.match(route, /AUTOMATIA_API_URL/);
   assert.match(route, /AUTOMATIA_API_KEY/);
   assert.match(route, /X-API-Key/);
+});
+
+test("typing an app name suggests that app and a plan can carry its slug", () => {
+  const apps = [
+    { name: "Gmail", slug: "gmail", logo: "https://logos.example/gmail" },
+    { name: "Google Sheets", slug: "googlesheets", logo: null },
+    { name: "Slack", slug: "slack", logo: null },
+  ];
+  assert.equal(matchApps("G", apps).length, 0);
+  assert.equal(matchApps("Gma", apps)[0]?.name, "Gmail");
+  assert.equal(matchApps("she", apps)[0]?.slug, "googlesheets");
+  assert.deepEqual(cleanAppSlugs(["gmail", "Gmail", "gmail", "not a slug"]), ["gmail"]);
+  const planned = upstreamCall({ action: "plan", text: "When Gmail gets an invoice, save it.", apps: ["gmail", "googlesheets"] });
+  assert.deepEqual(planned, { path: "/plan", body: { text: "When Gmail gets an invoice, save it.", suggest_workflow: true, include_schema: false, apps: ["gmail", "googlesheets"] } });
 });
 
 test("answer, optional, edit, and run stay on the dry planner", () => {
