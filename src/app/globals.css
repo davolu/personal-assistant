@@ -1048,6 +1048,32 @@ details[data-plan-panel][open] .plan-chevron {
   }
 }
 
+.automatia-strip {
+  scrollbar-width: none;
+}
+
+.automatia-strip::-webkit-scrollbar {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .automatia-frame {
+    position: fixed;
+    z-index: 20;
+    top: 0;
+    right: 0;
+    bottom: calc(3.75rem + env(safe-area-inset-bottom));
+    left: 0;
+  }
+}
+
+@media (min-width: 768px) {
+  .automatia-frame {
+    height: calc(100dvh - 4.5rem);
+    max-height: calc(100dvh - 4.5rem);
+  }
+}
+
 @media (max-width: 767px) {
   html[data-keyboard="open"],
   html[data-keyboard="open"] body {
@@ -1071,6 +1097,14 @@ details[data-plan-panel][open] .plan-chevron {
 
   html[data-keyboard="open"] [data-composer] {
     padding-bottom: 0.5rem !important;
+  }
+
+  html[data-keyboard="open"] .automatia-frame {
+    bottom: 0 !important;
+  }
+
+  html[data-keyboard="open"] [data-automatia-composer] {
+    bottom: auto !important;
   }
 
   html[data-keyboard="open"] [data-mobile-tabs] {

@@ -19,6 +19,7 @@ export type StepApp = { slug?: string; name?: string; category?: string | null }
 export type Step = {
   id: string;
   index?: number;
+  kind?: string;
   text?: string;
   status?: string;
   link?: string | null;
@@ -48,6 +49,90 @@ export type Offer = {
   actions: string[];
 };
 
+export type UiVariable = { token: string; field?: string; label: string; step_id?: string };
+export type UiOption = { value: string; label: string };
+export type UiApp = { slug?: string; name?: string; logo?: string | null };
+
+export type UiSummaryStep = {
+  step_id: string;
+  kind?: string;
+  app?: UiApp | null;
+  title?: string;
+  text?: string;
+  status?: string;
+  changes_things?: boolean;
+};
+
+export type UiSummary = {
+  type: "summary";
+  text: string;
+  trigger_count: number;
+  action_count: number;
+  complete: boolean;
+  steps: UiSummaryStep[];
+};
+
+export type UiTrigger = {
+  type: "trigger";
+  step_id: string;
+  text: string;
+  app?: UiApp | null;
+  title?: string;
+  variables: UiVariable[];
+};
+
+export type UiQuestion = {
+  type: "question";
+  id: string;
+  step_id: string;
+  field: string;
+  kind: string;
+  label: string;
+  app?: string | null;
+  help?: string | null;
+  required?: boolean;
+  suggestion?: string | null;
+  options: UiOption[];
+  variables: UiVariable[];
+  current?: unknown;
+  active: boolean;
+  picker_note?: string | null;
+};
+
+export type UiOptionalField = {
+  field: string;
+  label: string;
+  kind: string;
+  help?: string | null;
+  options: UiOption[];
+  value: unknown;
+};
+
+export type UiOptional = {
+  type: "optional_fields";
+  step_id: string;
+  title?: string;
+  fields: UiOptionalField[];
+};
+
+export type UiButton = { id: string; label: string; enabled: boolean };
+
+export type UiActionCard = {
+  type: "action_card";
+  text: string;
+  changes_count: number;
+  risky_steps: string[];
+  missing_count: number;
+  ready: boolean;
+  buttons: UiButton[];
+};
+
+export type UiPiece = UiSummary | UiTrigger | UiQuestion | UiOptional | UiActionCard;
+
+export type PlanEdit = { message?: string; removed?: string | null; changed: string[] };
+
+export type RunResult = { step_id: string; status?: string; count?: number; name?: string };
+
 export type Plan = {
   session_id?: string;
   reply?: string;
@@ -62,6 +147,10 @@ export type Plan = {
   is_offer?: boolean;
   offer?: Offer;
   request?: string;
+  ui: UiPiece[];
+  next_question: string | null;
+  edit?: PlanEdit;
+  results: RunResult[];
 };
 
 export type SwapHit = {
@@ -80,7 +169,9 @@ export type SwapList = {
   search: SwapHit[];
 };
 
-export type UpstreamCall = { path: "/health" | "/plan" | "/suggest" | "/swap" | "/workflow"; body?: Record<string, unknown> };
+export type UpstreamCall = { path: "/health" | "/plan" | "/suggest" | "/swap" | "/workflow" | "/answer" | "/optional" | "/edit" | "/run"; body?: Record<string, unknown> };
+
+export const EDIT_TEXT_MAX = 500;
 
 const VAGUE_START = /^\s*(?:(?:i|we)\s+(?:want|need|would like|wanna)|help me\b|how (?:do|can|could|should) (?:i|we)\b)/i;
 const VAGUE_NOUN = /\b(?:an?|the|my|our)\s+(?:[\w'-]+\s+){0,4}(?:agents?|assistants?|bots?|chatbots?|copilots?|workflows?|pipelines?|systems?|automations?|apps?|applications?|tools?)\b/i;
@@ -135,6 +226,10 @@ export function asPlan(data: unknown): Plan | null {
     is_offer: raw.is_offer === true,
     offer,
     request: typeof raw.request === "string" ? raw.request : undefined,
+    ui: parseUi(raw.ui),
+    next_question: typeof raw.next_question === "string" ? raw.next_question : null,
+    edit: parseEdit(raw.edit),
+    results: parseResults(raw.results),
   };
 }
 
@@ -165,6 +260,9 @@ export function upstreamCall(input: unknown): UpstreamCall | { error: string } {
   }
   if (raw.action === "swap") return swapCall(raw);
   if (raw.action === "workflow") return workflowCall(raw);
+  if (raw.action === "answer" || raw.action === "optional") return answerCall(raw, raw.action);
+  if (raw.action === "edit") return editCall(raw);
+  if (raw.action === "run") return runCall(raw);
   return { error: "That action is not available." };
 }
 
@@ -256,6 +354,289 @@ export function planNote(plan: Plan): string | null {
   return null;
 }
 
+export type ChatLogEntry =
+  | { id: string; type: "user"; text: string; small?: boolean }
+  | { id: string; type: "question"; question: UiQuestion }
+  | { id: string; type: "change"; text: string }
+  | { id: string; type: "error"; text: string }
+  | { id: string; type: "note"; text: string }
+  | { id: string; type: "run"; results: RunView[] };
+
+export type ChatFrame =
+  | { type: "user"; text: string; small?: boolean }
+  | { type: "summary" }
+  | { type: "trigger" }
+  | { type: "question"; question: UiQuestion; locked: boolean }
+  | { type: "change"; text: string }
+  | { type: "action" }
+  | { type: "run"; results: RunView[] }
+  | { type: "error"; text: string }
+  | { type: "note"; text: string }
+  | { type: "typing" };
+
+export type RunView = { step_id: string; app: string; title: string; logo?: string | null; ok: boolean; line: string };
+
+export type StripModel = { text: string; complete: boolean; steps: UiSummaryStep[] };
+
+export type FilledInput = { label: string; value: string };
+
+export type StepDetail = {
+  stepId: string;
+  title: string;
+  app: string;
+  logo?: string | null;
+  line: string;
+  trigger: boolean;
+  filled: FilledInput[];
+  optional: UiOptionalField[];
+  canSwap: boolean;
+};
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+export function activeQuestion(plan: Plan): UiQuestion | null {
+  const questions = plan.ui.filter((piece): piece is UiQuestion => piece.type === "question");
+  return questions.find((question) => question.active) ?? (plan.next_question ? questions.find((question) => question.id === plan.next_question) ?? null : null);
+}
+
+export function summaryStrip(plan: Plan): StripModel | null {
+  const summary = plan.ui.find((piece): piece is UiSummary => piece.type === "summary");
+  if (summary && summary.steps.length > 0) return { text: summary.text, complete: summary.complete, steps: summary.steps };
+  if (plan.steps.length === 0) return null;
+  const steps = plan.steps.map(summaryStepFromPlan);
+  const triggers = steps.filter((step) => step.kind === "trigger").length;
+  return { text: countLine(triggers, steps.length - triggers), complete: steps.every((step) => step.status === "complete"), steps };
+}
+
+export function triggerLine(plan: Plan): string | null {
+  const piece = plan.ui.find((item): item is UiTrigger => item.type === "trigger");
+  const raw = piece?.text?.trim() || summaryStrip(plan)?.steps.find((step) => step.kind === "trigger")?.text?.trim();
+  if (!raw) return null;
+  return /^when\b/i.test(raw) ? raw.charAt(0).toUpperCase() + raw.slice(1) : `When ${raw}`;
+}
+
+export function actionCard(plan: Plan): UiActionCard | null {
+  return plan.ui.find((piece): piece is UiActionCard => piece.type === "action_card") ?? null;
+}
+
+export function buttonEnabled(card: UiActionCard | null, id: string): boolean {
+  return card?.buttons.find((button) => button.id === id)?.enabled === true;
+}
+
+export function changeMessage(plan: Plan): string | null {
+  const message = plan.edit?.message?.trim();
+  return message || null;
+}
+
+export function fieldLabel(plan: Plan, stepId: string, field: string): string {
+  for (const piece of plan.ui) {
+    if (piece.type === "question" && piece.step_id === stepId && piece.field === field && piece.label.trim()) return piece.label.trim();
+    if (piece.type === "optional_fields" && piece.step_id === stepId) {
+      const hit = piece.fields.find((item) => item.field === field && item.label.trim());
+      if (hit) return hit.label.trim();
+    }
+  }
+  return paramLabel(field);
+}
+
+export function planVariables(plan: Plan): UiVariable[] {
+  const seen = new Set<string>();
+  const variables: UiVariable[] = [];
+  for (const piece of plan.ui) {
+    const list = piece.type === "trigger" || piece.type === "question" ? piece.variables : [];
+    for (const variable of list) {
+      if (!variable.token || seen.has(variable.token)) continue;
+      seen.add(variable.token);
+      variables.push(variable);
+    }
+  }
+  return variables;
+}
+
+export function questionPrefill(question: UiQuestion): string {
+  if (question.kind === "boolean" || question.kind === "choice" || question.kind === "number" || question.kind === "date") return "";
+  if (typeof question.suggestion === "string" && question.suggestion.trim()) return question.suggestion;
+  if (typeof question.current === "string" && question.current.trim()) return question.current;
+  return "";
+}
+
+export function publicHelp(help: string | null | undefined): string | null {
+  if (!help) return null;
+  const text = help.trim();
+  if (!text) return null;
+  if (/\b(llm|gpt|claude|gemini|schema|slug|endpoint|gliner|webhook|yyyy|iso\s*8601|iana|rrule|immutable|identifier)\b/i.test(text)) return null;
+  return text.length > 220 ? `${text.slice(0, 217)}…` : text;
+}
+
+export function friendlyBindings(text: string, plan: Plan): string {
+  return text.replace(/\{\{\s*(trigger|s\d+)\.([A-Za-z0-9_]+)\s*\}\}|\{(trigger|s\d+)\.([A-Za-z0-9_]+)\}/g, (match, leftStep: string | undefined, leftField: string | undefined, rightStep: string | undefined, rightField: string | undefined) => {
+    const label = variableLabel(plan, leftStep || rightStep || "", leftField || rightField || "");
+    return label || "from an earlier step";
+  });
+}
+
+export function answerDisplay(value: unknown, plan: Plan): string {
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value !== "string") return "Set";
+  const friendly = friendlyBindings(value.trim(), plan);
+  if (!friendly) return "Set";
+  return friendly.length > 180 ? `${friendly.slice(0, 177)}…` : friendly;
+}
+
+export function displayDate(value: string): string {
+  const match = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return value.trim();
+  const month = MONTHS[Number(match[2]) - 1];
+  if (!month) return value.trim();
+  return `${Number(match[3])} ${month} ${match[1]}`;
+}
+
+export function riskyNote(plan: Plan, card: UiActionCard): string | null {
+  const names = card.risky_steps.flatMap((id) => {
+    const step = plan.steps.find((item) => item.id === id);
+    const strip = summaryStrip(plan)?.steps.find((item) => item.step_id === id);
+    if (step?.kind === "trigger" || strip?.kind === "trigger") return [];
+    const app = strip?.app?.name?.trim() || step?.app?.name?.trim() || "An app";
+    const title = strip?.title?.trim() || step?.title?.trim() || "a step";
+    return [`${app} · ${title}`];
+  });
+  if (names.length === 0) return null;
+  return names.length === 1 ? `Needs a closer look: ${names[0]}.` : `Needs a closer look: ${names.join(", ")}.`;
+}
+
+export function stepDetail(plan: Plan, stepId: string): StepDetail | null {
+  const strip = summaryStrip(plan)?.steps.find((step) => step.step_id === stepId);
+  const step = plan.steps.find((item) => item.id === stepId);
+  if (!strip && !step) return null;
+  const trigger = strip?.kind === "trigger" || step?.kind === "trigger";
+  const optional = plan.ui.find((piece): piece is UiOptional => piece.type === "optional_fields" && piece.step_id === stepId);
+  const filled = Object.entries(step?.args ?? {}).flatMap(([field, arg]) => {
+    const shown = plainArg(arg.value, plan);
+    if (!shown) return [];
+    return [{ label: fieldLabel(plan, stepId, field), value: shown }];
+  });
+  const line = sentence(strip?.text || (trigger ? triggerLine(plan) : step?.text) || step?.title || "This step");
+  return {
+    stepId,
+    title: strip?.title?.trim() || step?.title?.trim() || (trigger ? "When this starts" : "This step"),
+    app: strip?.app?.name?.trim() || step?.app?.name?.trim() || "App",
+    logo: strip?.app?.logo,
+    line,
+    trigger,
+    filled,
+    optional: optional?.fields ?? [],
+    canSwap: Boolean(step?.tool) && !trigger,
+  };
+}
+
+export function runViews(plan: Plan): RunView[] {
+  return plan.results.map((result) => {
+    const strip = summaryStrip(plan)?.steps.find((step) => step.step_id === result.step_id);
+    const step = plan.steps.find((item) => item.id === result.step_id);
+    const count = result.count;
+    const named = result.name && !/^item\b/i.test(result.name) ? result.name : "";
+    const line = typeof count === "number" ? `${count} sample item${count === 1 ? "" : "s"}. Nothing was sent.` : named ? `${named}. Nothing was sent.` : "Sample only. Nothing was sent.";
+    return {
+      step_id: result.step_id,
+      app: strip?.app?.name?.trim() || step?.app?.name?.trim() || "App",
+      title: strip?.title?.trim() || step?.title?.trim() || "This step",
+      logo: strip?.app?.logo,
+      ok: result.status === "done" || result.status === "ok" || result.status === undefined,
+      line,
+    };
+  });
+}
+
+export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: boolean): ChatFrame[] {
+  const frames: ChatFrame[] = [];
+  const runs: ChatFrame[] = [];
+  const active = plan ? activeQuestion(plan) : null;
+  let placed = false;
+  for (const entry of log) {
+    if (entry.type === "run") {
+      runs.push({ type: "run", results: entry.results });
+      continue;
+    }
+    if (entry.type === "user") {
+      frames.push({ type: "user", text: entry.text, small: entry.small });
+      if (!placed && plan && !entry.small) {
+        frames.push({ type: "summary" }, { type: "trigger" });
+        placed = true;
+      }
+      continue;
+    }
+    if (entry.type === "question") {
+      frames.push({ type: "question", question: entry.question, locked: loading || !active || active.id !== entry.question.id });
+      continue;
+    }
+    frames.push(entry);
+  }
+  if (plan && !placed && plan.steps.length > 0) frames.push({ type: "summary" }, { type: "trigger" });
+  const cancelled = plan?.status === "cancelled";
+  if (plan && !active && !cancelled && !blocksSteps(plan)) frames.push({ type: "action" });
+  frames.push(...runs);
+  if (loading) frames.push({ type: "typing" });
+  return frames;
+}
+
+export function optionalInitial(field: UiOptionalField): string | boolean | null {
+  if (field.value === null || field.value === undefined || field.value === "") return field.kind === "boolean" ? false : null;
+  if (field.kind === "boolean") return field.value === true;
+  if (typeof field.value === "number" && Number.isFinite(field.value)) return String(field.value);
+  if (typeof field.value === "string") {
+    if (field.kind === "date") return field.value.slice(0, 10);
+    return field.value;
+  }
+  return null;
+}
+
+function summaryStepFromPlan(step: Step): UiSummaryStep {
+  return {
+    step_id: step.id,
+    kind: step.kind,
+    app: step.app ? { slug: step.app.slug, name: step.app.name } : null,
+    title: step.title,
+    text: step.text,
+    status: step.missing.length > 0 ? "needs_input" : "complete",
+    changes_things: step.writes === true,
+  };
+}
+
+function countLine(triggers: number, actions: number): string {
+  return `${triggers} trigger${triggers === 1 ? "" : "s"} and ${actions} action${actions === 1 ? "" : "s"}`;
+}
+
+function variableLabel(plan: Plan, stepRef: string, field: string): string | null {
+  for (const variable of planVariables(plan)) {
+    const sameField = variable.field === field;
+    const triggerToken = stepRef === "trigger" && variable.token.startsWith("{trigger.");
+    const sameStep = variable.step_id === stepRef;
+    if (sameField && (sameStep || triggerToken)) return variable.label;
+  }
+  return null;
+}
+
+function plainArg(value: unknown, plan: Plan): string | null {
+  if (typeof value === "string") {
+    const friendly = friendlyBindings(value.trim(), plan);
+    if (!friendly) return null;
+    return /^\d{4}-\d{2}-\d{2}/.test(friendly) ? displayDate(friendly) : friendly;
+  }
+  if (isRecord(value)) {
+    const named = typeof value.name === "string" ? value.name : null;
+    if (named) return friendlyBindings(named, plan);
+    return "Filled in";
+  }
+  return formatArgValue(value);
+}
+
+function sentence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "This step";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
 function swapCall(raw: Record<string, unknown>): UpstreamCall | { error: string } {
   const step = token(raw.step, 40);
   if (!step) return { error: "Choose a step to swap." };
@@ -272,6 +653,44 @@ function swapCall(raw: Record<string, unknown>): UpstreamCall | { error: string 
   if (query && !query.ok) return { error: "Keep the search under 500 characters." };
   if (query?.text) body.query = query.text;
   return { path: "/swap", body };
+}
+
+function answerCall(raw: Record<string, unknown>, action: "answer" | "optional"): UpstreamCall | { error: string } {
+  const sessionId = token(raw.session_id, 80);
+  if (!sessionId) return { error: "That preview expired. Plan it again." };
+  const stepId = token(raw.step_id, 40);
+  if (!stepId) return { error: "Choose a step first." };
+  const field = token(raw.field, 80);
+  if (!field) return { error: "Choose what to fill in." };
+  const value = answerValue(raw.value);
+  if (!value.ok) return { error: value.error };
+  return { path: action === "answer" ? "/answer" : "/optional", body: { session_id: sessionId, step_id: stepId, field, value: value.value, include_schema: false } };
+}
+
+function editCall(raw: Record<string, unknown>): UpstreamCall | { error: string } {
+  const sessionId = token(raw.session_id, 80);
+  if (!sessionId) return { error: "That preview expired. Plan it again." };
+  const text = cleanText(raw.text, EDIT_TEXT_MAX);
+  if (!text.ok) return { error: text.error.startsWith("Keep it under") ? "Keep the change under 500 characters." : "Say what to change." };
+  return { path: "/edit", body: { session_id: sessionId, text: text.text, include_schema: false } };
+}
+
+function runCall(raw: Record<string, unknown>): UpstreamCall | { error: string } {
+  const sessionId = token(raw.session_id, 80);
+  if (!sessionId) return { error: "That preview expired. Plan it again." };
+  return { path: "/run", body: { session_id: sessionId } };
+}
+
+function answerValue(value: unknown): { ok: true; value: string | number | boolean } | { ok: false; error: string } {
+  if (typeof value === "boolean") return { ok: true, value };
+  if (typeof value === "number" && Number.isFinite(value)) return { ok: true, value };
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!text) return { ok: false, error: "Type an answer." };
+    if (text.length > PLAN_TEXT_MAX) return { ok: false, error: `Keep it under ${PLAN_TEXT_MAX} characters.` };
+    return { ok: true, value: text };
+  }
+  return { ok: false, error: "Type an answer." };
 }
 
 function workflowCall(raw: Record<string, unknown>): UpstreamCall | { error: string } {
@@ -342,6 +761,7 @@ function normalizeStep(raw: Record<string, unknown>): Step | null {
   return {
     id: raw.id,
     index: typeof raw.index === "number" ? raw.index : undefined,
+    kind: typeof raw.kind === "string" ? raw.kind : undefined,
     text: typeof raw.text === "string" ? raw.text : undefined,
     status: typeof raw.status === "string" ? raw.status : undefined,
     link: typeof raw.link === "string" ? raw.link : null,
@@ -384,4 +804,151 @@ function hitList(value: unknown): SwapHit[] {
 
 function clip(text: string): string {
   return text.length > 300 ? `${text.slice(0, 297)}…` : text;
+}
+
+function parseUi(value: unknown): UiPiece[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isRecord).flatMap((piece) => {
+    const parsed = parsePiece(piece);
+    return parsed ? [parsed] : [];
+  });
+}
+
+function parsePiece(raw: Record<string, unknown>): UiPiece | null {
+  if (raw.type === "summary") return parseSummary(raw);
+  if (raw.type === "trigger") return parseTrigger(raw);
+  if (raw.type === "question") return parseQuestion(raw);
+  if (raw.type === "optional_fields") return parseOptional(raw);
+  if (raw.type === "action_card") return parseAction(raw);
+  return null;
+}
+
+function parseSummary(raw: Record<string, unknown>): UiSummary | null {
+  if (!Array.isArray(raw.steps)) return null;
+  const steps = raw.steps.filter(isRecord).flatMap((step) => {
+    if (typeof step.step_id !== "string" || !step.step_id) return [];
+    return [parseSummaryStep(step)];
+  });
+  return {
+    type: "summary",
+    text: typeof raw.text === "string" && raw.text.trim() ? raw.text : countLine(steps.filter((step) => step.kind === "trigger").length, steps.filter((step) => step.kind !== "trigger").length),
+    trigger_count: typeof raw.trigger_count === "number" ? raw.trigger_count : steps.filter((step) => step.kind === "trigger").length,
+    action_count: typeof raw.action_count === "number" ? raw.action_count : steps.filter((step) => step.kind !== "trigger").length,
+    complete: raw.complete === true,
+    steps,
+  };
+}
+
+function parseSummaryStep(step: Record<string, unknown>): UiSummaryStep {
+  return {
+    step_id: String(step.step_id),
+    kind: typeof step.kind === "string" ? step.kind : undefined,
+    app: parseUiApp(step.app),
+    title: typeof step.title === "string" ? step.title : undefined,
+    text: typeof step.text === "string" ? step.text : undefined,
+    status: typeof step.status === "string" ? step.status : undefined,
+    changes_things: step.changes_things === true,
+  };
+}
+
+function parseTrigger(raw: Record<string, unknown>): UiTrigger | null {
+  if (typeof raw.step_id !== "string" || typeof raw.text !== "string") return null;
+  return { type: "trigger", step_id: raw.step_id, text: raw.text, app: parseUiApp(raw.app), title: typeof raw.title === "string" ? raw.title : undefined, variables: parseVariables(raw.variables) };
+}
+
+function parseQuestion(raw: Record<string, unknown>): UiQuestion | null {
+  if (typeof raw.id !== "string" || typeof raw.step_id !== "string" || typeof raw.field !== "string" || typeof raw.label !== "string") return null;
+  const picker = isRecord(raw.picker) && typeof raw.picker.note === "string" ? raw.picker.note : null;
+  return {
+    type: "question",
+    id: raw.id,
+    step_id: raw.step_id,
+    field: raw.field,
+    kind: typeof raw.kind === "string" ? raw.kind : "text",
+    label: raw.label,
+    app: typeof raw.app === "string" ? raw.app : null,
+    help: typeof raw.help === "string" ? raw.help : null,
+    required: raw.required === true,
+    suggestion: typeof raw.suggestion === "string" ? raw.suggestion : null,
+    options: parseOptions(raw.options),
+    variables: parseVariables(raw.variables),
+    current: raw.current,
+    active: raw.active === true,
+    picker_note: picker,
+  };
+}
+
+function parseOptional(raw: Record<string, unknown>): UiOptional | null {
+  if (typeof raw.step_id !== "string" || !Array.isArray(raw.fields)) return null;
+  const fields = raw.fields.filter(isRecord).flatMap((field) => {
+    if (typeof field.field !== "string" || typeof field.label !== "string") return [];
+    const item: UiOptionalField = {
+      field: field.field,
+      label: field.label,
+      kind: typeof field.kind === "string" ? field.kind : "text",
+      help: typeof field.help === "string" ? field.help : null,
+      options: parseOptions(field.options),
+      value: field.value === undefined ? null : field.value,
+    };
+    return [item];
+  });
+  return { type: "optional_fields", step_id: raw.step_id, title: typeof raw.title === "string" ? raw.title : undefined, fields };
+}
+
+function parseAction(raw: Record<string, unknown>): UiActionCard | null {
+  if (typeof raw.text !== "string") return null;
+  const buttons = Array.isArray(raw.buttons) ? raw.buttons.filter(isRecord).flatMap((button) => {
+    if (typeof button.id !== "string" || typeof button.label !== "string") return [];
+    return [{ id: button.id, label: button.label, enabled: button.enabled === true }];
+  }) : [];
+  return {
+    type: "action_card",
+    text: raw.text,
+    changes_count: typeof raw.changes_count === "number" ? raw.changes_count : 0,
+    risky_steps: stringList(raw.risky_steps),
+    missing_count: typeof raw.missing_count === "number" ? raw.missing_count : 0,
+    ready: raw.ready === true,
+    buttons,
+  };
+}
+
+function parseEdit(value: unknown): PlanEdit | undefined {
+  if (!isRecord(value)) return undefined;
+  return {
+    message: typeof value.message === "string" ? value.message : undefined,
+    removed: typeof value.removed === "string" || value.removed === null ? (value.removed as string | null) : undefined,
+    changed: stringList(value.changed),
+  };
+}
+
+function parseResults(value: unknown): RunResult[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isRecord).flatMap((row) => {
+    if (typeof row.step_id !== "string") return [];
+    const result = isRecord(row.result) ? row.result : {};
+    return [{ step_id: row.step_id, status: typeof row.status === "string" ? row.status : undefined, count: typeof result.count === "number" ? result.count : undefined, name: typeof result.name === "string" ? result.name : undefined }];
+  });
+}
+
+function parseUiApp(value: unknown): UiApp | null {
+  if (!isRecord(value)) return null;
+  return { slug: typeof value.slug === "string" ? value.slug : undefined, name: typeof value.name === "string" ? value.name : undefined, logo: typeof value.logo === "string" ? value.logo : null };
+}
+
+function parseVariables(value: unknown): UiVariable[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isRecord).flatMap((item) => {
+    if (typeof item.token !== "string" || typeof item.label !== "string") return [];
+    return [{ token: item.token, field: typeof item.field === "string" ? item.field : undefined, label: item.label, step_id: typeof item.step_id === "string" ? item.step_id : undefined }];
+  });
+}
+
+function parseOptions(value: unknown): UiOption[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isRecord).flatMap((item) => {
+    const optionValue = typeof item.value === "string" ? item.value : typeof item.value === "number" ? String(item.value) : "";
+    const label = typeof item.label === "string" ? item.label : optionValue;
+    if (!optionValue || !label) return [];
+    return [{ value: optionValue, label }];
+  });
 }
