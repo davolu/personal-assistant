@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { SUPPORTED_TOOLKITS, toolkitComposioSlug, toolkitLogo } from "@/lib/toolkits";
-import { approvalRowsFromPlan, askForField, confirmLine, contentChip, isIdField, isSelfField } from "@/lib/automatia-live";
+import { approvalRowsFromPlan, askForField, confirmLine, contentChip, idFromLink, isEnumField, isIdField, isSelfField, namedLogin } from "@/lib/automatia-live";
 import {
   actionCard,
   answerParts,
@@ -718,6 +718,20 @@ function QuestionControl({
     return <NumberAnswer disabled={disabled} onCommit={(value) => onAnswer(question, value, String(value))} />;
   }
   const toolkit = plan ? questionToolkit(plan, question) : null;
+  if (question.options.length > 0) {
+    return (
+      <div className="mt-3 flex flex-wrap gap-2">
+        {question.options.map((option) => (
+          <button key={option.value} type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => onAnswer(question, option.value, option.label)}>
+            {option.label}
+          </button>
+        ))}
+      </div>
+    );
+  }
+  if (isEnumField(question.field) && toolkit) {
+    return <EnumAnswer question={question} toolkit={toolkit} plan={plan} disabled={disabled} onAnswer={onAnswer} />;
+  }
   if (toolkit && wantsPicker(question)) {
     return (
       <PickAnswer
@@ -925,6 +939,12 @@ function SelfQuestion({
   questionRef.current = question;
   const toolkitSlug = toolkit?.slug ?? "";
   const toolkitName = toolkit?.name ?? "";
+  const login = namedLogin(plan?.request ?? "");
+  useEffect(() => {
+    if (!login || sent.current) return;
+    sent.current = true;
+    answerRef.current(questionRef.current, login, login, true);
+  }, [login]);
   useEffect(() => {
     const current = questionRef.current;
     if (!toolkitSlug) {
@@ -935,7 +955,7 @@ function SelfQuestion({
     void fetch("/api/automatia/options", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ toolkit: toolkitSlug, name: toolkitName, field: current.field, label: line, help: current.help }),
+      body: JSON.stringify({ toolkit: toolkitSlug, name: toolkitName, field: current.field, label: line, help: current.help, request: plan?.request ?? "", required: question.required !== false }),
     })
       .then(async (response) => (response.ok ? response.json() : { mode: "type" }))
       .then((data: { mode?: string; value?: string; label?: string; options?: { id?: string; label?: string }[] }) => {
@@ -959,7 +979,8 @@ function SelfQuestion({
     return () => {
       stop = true;
     };
-  }, [line, toolkitName, toolkitSlug]);
+  }, [line, plan?.request, question.required, toolkitName, toolkitSlug]);
+  if (login) return null;
   if (phase === "choose") {
     return (
       <div data-question-card className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
@@ -1060,44 +1081,65 @@ function PickAnswer({
   disabled: boolean;
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
 }) {
-  const [mode, setMode] = useState<"loading" | "pick" | "type">("loading");
+  const [mode, setMode] = useState<"loading" | "pick" | "link">("loading");
   const [options, setOptions] = useState<{ id: string; label: string }[]>([]);
+  const [createLabel, setCreateLabel] = useState("");
   const [query, setQuery] = useState("");
+  const answered = useRef(false);
+  const answerRef = useRef(onAnswer);
+  answerRef.current = onAnswer;
   useEffect(() => {
     const controller = new AbortController();
-    void fetch("/api/automatia/options", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ toolkit: toolkit.slug, name: toolkit.name, field: question.field, label: question.label, help: question.help }),
-      signal: controller.signal,
-    })
-      .then(async (response) => (response.ok ? response.json() : null) as Promise<{ mode?: string; options?: { id?: unknown; label?: unknown }[] } | null>)
-      .then((data) => {
-        const items = Array.isArray(data?.options)
-          ? data.options.flatMap((item) => (typeof item.id === "string" && typeof item.label === "string" && item.id && item.label ? [{ id: item.id, label: item.label }] : []))
-          : [];
-        if (data?.mode === "pick" && items.length > 0) {
-          setOptions(items);
-          setMode("pick");
-          return;
-        }
-        setMode("type");
+    const timer = window.setTimeout(() => {
+      void fetch("/api/automatia/options", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ toolkit: toolkit.slug, name: toolkit.name, field: question.field, label: question.label, help: question.help, query, request: suggestion }),
+        signal: controller.signal,
       })
-      .catch((error: unknown) => {
-        if (error instanceof DOMException && error.name === "AbortError") return;
-        setMode("type");
-      });
-    return () => controller.abort();
-  }, [question.field, question.help, question.id, question.label, toolkit.name, toolkit.slug]);
-  if (mode === "type") {
+        .then(async (response) => (response.ok ? response.json() : null) as Promise<{ mode?: string; value?: string; label?: string; createLabel?: string; options?: { id?: unknown; label?: unknown }[] } | null>)
+        .then((data) => {
+          if (answered.current) return;
+          if (data?.mode === "fill" && data.value) {
+            answered.current = true;
+            answerRef.current(question, data.value, data.label || data.value);
+            return;
+          }
+          const items = Array.isArray(data?.options)
+            ? data.options.flatMap((item) => (typeof item.id === "string" && typeof item.label === "string" && item.id && item.label ? [{ id: item.id, label: item.label }] : []))
+            : [];
+          setCreateLabel(typeof data?.createLabel === "string" ? data.createLabel : "");
+          setOptions(items);
+          setMode(items.length > 0 ? "pick" : "link");
+        })
+        .catch((error: unknown) => {
+          if (error instanceof DOMException && error.name === "AbortError") return;
+          setMode("link");
+        });
+    }, query ? 250 : 0);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [query, question, suggestion, toolkit.name, toolkit.slug]);
+  if (mode === "link") {
     return (
-      <TextAnswer
-        initial={questionPrefill(question)}
-        variables={variables}
-        suggestion={suggestion}
+      <PasteLink
         disabled={disabled}
-        onCommit={(value) => onAnswer(question, value, value)}
-        onAccept={() => suggestion && onAnswer(question, suggestion, suggestion)}
+        createLabel={createLabel}
+        onCreate={() => {
+          void fetch("/api/automatia/options", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ action: "create", toolkit: toolkit.slug, name: toolkit.name, field: question.field, label: question.label, request: suggestion }),
+          })
+            .then(async (response) => (response.ok ? response.json() : null) as Promise<{ value?: string; label?: string } | null>)
+            .then((data) => {
+              if (data?.value) onAnswer(question, data.value, data.label || data.value);
+            })
+            .catch(() => undefined);
+        }}
+        onCommit={(value) => onAnswer(question, idFromLink(value) || value, value)}
       />
     );
   }
@@ -1119,12 +1161,89 @@ function PickAnswer({
               </button>
             ))}
           </div>
+          {createLabel && (
+            <button type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => setMode("link")}>
+              {createLabel}
+            </button>
+          )}
           {shown.length === 0 && <p className="px-1 text-sm text-muted">Nothing matches.</p>}
-          <button type="button" className="self-start text-sm font-semibold text-muted" onClick={() => setMode("type")}>
-            Type it instead
-          </button>
+          <PasteLink disabled={disabled} onCommit={(value) => onAnswer(question, idFromLink(value) || value, value)} />
         </>
       )}
+    </div>
+  );
+}
+
+function PasteLink({ disabled, createLabel, onCreate, onCommit }: { disabled: boolean; createLabel?: string; onCreate?: () => void; onCommit: (value: string) => void }) {
+  const [value, setValue] = useState("");
+  const id = useId();
+  return (
+    <form
+      className="flex flex-col gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (value.trim()) onCommit(value.trim());
+      }}
+    >
+      {createLabel && onCreate && (
+        <button type="button" className="min-h-11 self-start rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={onCreate}>
+          {createLabel}
+        </button>
+      )}
+      <label className="sr-only" htmlFor={id}>
+        Paste a link
+      </label>
+      <input id={id} value={value} disabled={disabled} onChange={(event) => setValue(event.target.value)} placeholder="Paste a link" className="min-h-11 w-full rounded-full border border-line bg-panel px-4 text-base outline-none focus-visible:border-ink" />
+    </form>
+  );
+}
+
+function EnumAnswer({
+  question,
+  toolkit,
+  plan,
+  disabled,
+  onAnswer,
+}: {
+  question: UiQuestion;
+  toolkit: PlanApp;
+  plan: Plan | null;
+  disabled: boolean;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
+}) {
+  const [options, setOptions] = useState<string[]>([]);
+  const sent = useRef(false);
+  const tool = plan?.steps.find((step) => step.id === question.step_id)?.tool ?? "";
+  useEffect(() => {
+    let stop = false;
+    void fetch("/api/automatia/options", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ toolkit: toolkit.slug, name: toolkit.name, field: question.field, label: question.label, tool, required: question.required !== false }),
+    })
+      .then(async (response) => (response.ok ? response.json() : null) as Promise<{ mode?: string; value?: string; label?: string; options?: { id?: string; label?: string }[] } | null>)
+      .then((data) => {
+        if (stop || sent.current) return;
+        if (data?.mode === "fill" && data.value) {
+          sent.current = true;
+          onAnswer(question, data.value, data.label || data.value);
+          return;
+        }
+        setOptions((data?.options ?? []).flatMap((option) => (option.label ? [option.label] : [])));
+      })
+      .catch(() => undefined);
+    return () => {
+      stop = true;
+    };
+  }, [onAnswer, question, tool, toolkit.name, toolkit.slug]);
+  if (sent.current || options.length === 0) return null;
+  return (
+    <div className="mt-3 flex flex-wrap gap-2">
+      {options.map((option) => (
+        <button key={option} type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => onAnswer(question, option, option)}>
+          {option}
+        </button>
+      ))}
     </div>
   );
 }

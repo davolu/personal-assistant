@@ -1,5 +1,5 @@
 import { selfOptions } from "@/lib/automatia-self";
-import { askForField, fieldDescriptions, fieldGaps, isSelfField, normalizeListedTool } from "@/lib/automatia-live";
+import { askForField, enumDecision, fieldDescriptions, fieldGaps, inputProperties, isSelfField, namedLogin, normalizeListedTool } from "@/lib/automatia-live";
 import { getSession } from "@/lib/session";
 import { toolkitComposioSlug } from "@/lib/toolkits";
 
@@ -17,21 +17,39 @@ export async function POST(request: Request) {
     return Response.json({ gaps: [] }, { headers });
   }
   const steps = parseSteps(body);
+  const asked = requestText(body);
+  const login = namedLogin(asked);
   const gaps = [];
   const filled = [];
   for (const step of steps) {
-    const schema = step.tool && process.env.COMPOSIO_API_KEY ? await toolSchema(step.tool) : { required: [] as string[], descriptions: {} as Record<string, string> };
+    const schema = step.tool && process.env.COMPOSIO_API_KEY ? await toolSchema(step.tool) : { required: [] as string[], descriptions: {} as Record<string, string>, properties: {} as Record<string, unknown> };
     for (const gap of fieldGaps({ args: step.args, required: schema.required, missing: step.missing })) {
       const description = schema.descriptions[gap.field.toLowerCase()] ?? "";
       const label = askForField(gap.field, step.appName, description, step.title);
+      const decision = enumDecision(schema.properties[gap.field.toLowerCase()]);
+      if (decision?.mode === "fill") {
+        filled.push({ step_id: step.id, field: gap.field, value: decision.value, display: decision.value });
+        continue;
+      }
+      if (decision?.mode === "chips") {
+        gaps.push({ step_id: step.id, field: gap.field, pick: true, label, options: decision.options.map((value) => ({ id: value, label: value })), app: { slug: step.appSlug, name: step.appName } });
+        if (gaps.length >= 8) return Response.json({ gaps, filled }, { headers });
+        continue;
+      }
+      if (isSelfField(gap.field, description) && login) {
+        filled.push({ step_id: step.id, field: gap.field, value: login, display: login });
+        continue;
+      }
       if (isSelfField(gap.field, description) && process.env.COMPOSIO_API_KEY) {
-        const options = await selfOptions(session.user.id, step.appSlug);
-        if (options.length === 1 && options[0]) {
-          filled.push({ step_id: step.id, field: gap.field, value: options[0].id, display: options[0].label });
+        const own = await selfOptions(session.user.id, step.appSlug);
+        const optional = !schema.required.some((name) => name.toLowerCase() === gap.field.toLowerCase()) && !step.missing.some((name) => name.toLowerCase() === gap.field.toLowerCase());
+        if (own.options.length === 1 && own.options[0]) {
+          filled.push({ step_id: step.id, field: gap.field, value: own.options[0].id, display: own.options[0].label });
           continue;
         }
-        if (options.length > 1) {
-          gaps.push({ step_id: step.id, field: gap.field, pick: true, self: true, label, options, app: { slug: step.appSlug, name: step.appName } });
+        if (own.options.length === 0 && optional) continue;
+        if (own.options.length > 1) {
+          gaps.push({ step_id: step.id, field: gap.field, pick: true, self: true, label, options: own.options, app: { slug: step.appSlug, name: step.appName } });
           if (gaps.length >= 8) return Response.json({ gaps, filled }, { headers });
           continue;
         }
@@ -43,7 +61,7 @@ export async function POST(request: Request) {
   return Response.json({ gaps, filled }, { headers });
 }
 
-async function toolSchema(tool: string): Promise<{ required: string[]; descriptions: Record<string, string> }> {
+async function toolSchema(tool: string): Promise<{ required: string[]; descriptions: Record<string, string>; properties: Record<string, unknown> }> {
   try {
     const { Composio } = await import("@composio/core");
     const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
@@ -51,10 +69,16 @@ async function toolSchema(tool: string): Promise<{ required: string[]; descripti
     const list = Array.isArray(raw) ? raw : [];
     const match = list.find((item) => normalizeListedTool(item)?.slug === tool) ?? list[0];
     const found = normalizeListedTool(match);
-    return { required: found?.required ?? [], descriptions: fieldDescriptions(match) };
+    return { required: found?.required ?? [], descriptions: fieldDescriptions(match), properties: inputProperties(match) };
   } catch {
-    return { required: [], descriptions: {} };
+    return { required: [], descriptions: {}, properties: {} };
   }
+}
+
+function requestText(body: unknown): string {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return "";
+  const request = (body as { request?: unknown }).request;
+  return typeof request === "string" ? request.slice(0, 400) : "";
 }
 
 function parseSteps(body: unknown): { id: string; tool: string | null; appName: string; appSlug: string; args: Record<string, unknown>; missing: string[]; title: string }[] {
