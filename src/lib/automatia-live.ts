@@ -168,6 +168,200 @@ export function looksResolvedId(value: string): boolean {
   return false;
 }
 
+const LOGIN_STOP = new Set(["my", "me", "the", "a", "an", "it", "prs", "pr", "emails", "email", "messages", "issues", "issue", "pull", "requests", "request", "github", "gmail", "drive", "sheet", "sheets"]);
+
+/** A login the person named, such as the word after "on" or an @handle. */
+export function namedLogin(request: string): string {
+  const at = request.match(/@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/);
+  if (at?.[1] && isLogin(at[1])) return at[1];
+  const matches = [...request.matchAll(/\b(?:on|for|as|user|login|account)\s+@?([A-Za-z0-9](?:[A-Za-z0-9-]{1,38}))\b/gi)];
+  for (let index = matches.length - 1; index >= 0; index -= 1) {
+    const token = matches[index]?.[1] ?? "";
+    if (isLogin(token)) return token;
+  }
+  return "";
+}
+
+export function isLogin(value: string): boolean {
+  const token = value.trim().replace(/^@/, "");
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{1,38})$/.test(token) && !LOGIN_STOP.has(token.toLowerCase());
+}
+
+export function isEnumField(field: string): boolean {
+  if (!field || CONTENT_FIELD.test(field) || isIdField(field)) return false;
+  return /(input_?option|format|visibility|mime_?type|role|permission)$/i.test(field.trim());
+}
+
+const PREFERRED_ENUM = ["USER_ENTERED", "RAW"];
+
+/** Schema enum: use the default quietly, otherwise the choices are chips. */
+export function enumDecision(property: unknown): { mode: "fill"; value: string } | { mode: "chips"; options: string[] } | null {
+  if (!isRecord(property)) return null;
+  const values = Array.isArray(property.enum) ? property.enum.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
+  if (values.length === 0) return null;
+  const explicit = typeof property.default === "string" && values.includes(property.default) ? property.default : "";
+  const described = enumDefaultFromText(text(property.description), values);
+  const preferred = PREFERRED_ENUM.find((item) => values.includes(item)) ?? "";
+  const chosen = explicit || described || preferred;
+  if (chosen) return { mode: "fill", value: chosen };
+  if (values.length === 1 && values[0]) return { mode: "fill", value: values[0] };
+  return { mode: "chips", options: values.slice(0, 8) };
+}
+
+/** Accept what the person typed when the picker has nothing to choose. */
+export function acceptTypedPick(input: { typed: string; options: { id: string; label: string }[]; field: string; description?: string }): { value: string; display: string } | null {
+  const typed = input.typed.trim();
+  if (!typed) return null;
+  const fromLink = idFromLink(typed);
+  const query = fromLink || typed.replace(/^@/, "");
+  const hit = matchOption(query, input.options) ?? input.options.find((option) => option.id.toLowerCase() === query.toLowerCase() || option.label.toLowerCase() === query.toLowerCase());
+  if (hit) return { value: hit.id, display: hit.label };
+  if (looksResolvedId(query)) return { value: query, display: typed };
+  if (input.options.length === 0) return { value: query, display: query };
+  if (isSelfField(input.field, input.description) && isLogin(query)) return { value: query, display: query };
+  return null;
+}
+
+export function idFromLink(value: string): string {
+  const trimmed = value.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return "";
+  try {
+    const parts = new URL(trimmed).pathname.split("/").filter(Boolean);
+    const marker = parts.findIndex((part) => part === "d");
+    const id = marker >= 0 ? parts[marker + 1] : parts.at(-1);
+    return id && id.length >= 6 ? id : "";
+  } catch {
+    return "";
+  }
+}
+
+export function resourceName(request: string, field: string): string {
+  const titled = request.match(/\btitled\s+([A-Za-z0-9][A-Za-z0-9_-]{0,40})/i)?.[1]?.trim();
+  if (titled) return `${titled} emails`.replace(/\s+/g, " ").slice(0, 80);
+  const noun = field.replace(/_id$/i, "").replace(/[_-]+/g, " ").trim();
+  return noun ? `New ${noun}`.slice(0, 80) : "New item";
+}
+
+const ROW_FIELD = /^(values|rows|cells|table)$/i;
+
+/** Turn a list of records, a scalar, or a string into the 2D rows a table field expects. */
+export function coerceArg(field: string, value: unknown): unknown {
+  if (!ROW_FIELD.test(field) && !/_values$|_rows$/i.test(field)) return value;
+  return toRows(value);
+}
+
+export function chooseCreateTool(tools: ListedTool[], field: string): ListedTool | null {
+  const nouns = hintTokens(field, "", null);
+  const eligible = tools.filter((tool) => /(^|_)CREATE(_|$)/.test(tool.slug.toUpperCase()) && classifyEffect(tool.slug) !== "read");
+  let best: { tool: ListedTool; score: number } | null = null;
+  for (const tool of eligible) {
+    const score = scoreTool(tool, nouns);
+    if (!best || score > best.score) best = { tool, score };
+  }
+  return best && best.score > 0 ? best.tool : null;
+}
+
+export function selfIdentity(data: unknown): { id: string; label: string }[] {
+  const found: { id: string; label: string }[] = [];
+  const seen = new Set<string>();
+  walk(data, 0);
+  return found.slice(0, 8);
+  function walk(node: unknown, depth: number) {
+    if (depth > 5 || found.length >= 8) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (!isRecord(node)) return;
+    const login = firstText(node, ["login", "username", "screen_name"]);
+    if (login && isLogin(login) && !seen.has(login.toLowerCase())) {
+      seen.add(login.toLowerCase());
+      found.push({ id: login, label: firstText(node, ["name", "display_name"]) || login });
+    }
+    for (const value of Object.values(node)) walk(value, depth + 1);
+  }
+}
+
+export function inputProperties(raw: unknown): Record<string, unknown> {
+  if (!isRecord(raw)) return {};
+  const fn = isRecord(raw.function) ? raw.function : null;
+  const input = raw.input_parameters ?? raw.inputParameters ?? fn?.parameters;
+  if (!isRecord(input) || !isRecord(input.properties)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input.properties)) out[key.toLowerCase()] = value;
+  return out;
+}
+
+export function logAutomatia(scope: string, reason: string, fields: Record<string, string | number | boolean | null>): void {
+  const safe: Record<string, string | number | boolean | null> = { scope, reason };
+  for (const [key, value] of Object.entries(fields)) {
+    if (/key|token|secret|password|authorization/i.test(key)) continue;
+    safe[key] = typeof value === "string" ? value.slice(0, 120) : value;
+  }
+  console.info(JSON.stringify(safe));
+}
+
+function enumDefaultFromText(description: string, values: string[]): string {
+  const match = description.match(/defaults?\s+to\s+["'`]?([A-Za-z0-9_]+)["'`]?/i);
+  const named = match?.[1] ?? "";
+  return values.find((value) => value.toLowerCase() === named.toLowerCase()) ?? "";
+}
+
+function toRows(value: unknown): unknown {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return [[value]];
+  if (Array.isArray(value)) {
+    if (value.every((item) => Array.isArray(item))) return value;
+    const records = value.filter(isRecord);
+    if (records.length === value.length && records.length > 0) return objectsToRows(records);
+    if (value.every((item) => item === null || ["string", "number", "boolean"].includes(typeof item))) return [value];
+    return value;
+  }
+  if (isRecord(value)) {
+    for (const key of ["messages", "emails", "items", "results", "files", "records", "data"]) {
+      const list = value[key];
+      if (Array.isArray(list) && list.every(isRecord) && list.length > 0) return objectsToRows(list.filter(isRecord));
+    }
+  }
+  return value;
+}
+
+function objectsToRows(records: Record<string, unknown>[]): unknown[][] {
+  const pairs: [string, string][] = [
+    ["from", "From"],
+    ["sender", "From"],
+    ["subject", "Subject"],
+    ["title", "Title"],
+    ["name", "Name"],
+    ["date", "Date"],
+    ["snippet", "Snippet"],
+    ["url", "Url"],
+  ];
+  const keys: string[] = [];
+  const labels: string[] = [];
+  const used = new Set<string>();
+  for (const [key, label] of pairs) {
+    if (used.has(label)) continue;
+    if (!records.some((record) => rowCell(record, key))) continue;
+    used.add(label);
+    keys.push(key);
+    labels.push(label);
+  }
+  if (keys.length === 0) {
+    const fallback = Object.keys(records[0] ?? {}).filter((key) => !/header|payload|raw/i.test(key)).slice(0, 6);
+    return [fallback, ...records.slice(0, 40).map((record) => fallback.map((key) => rowCell(record, key)))];
+  }
+  return [labels, ...records.slice(0, 40).map((record) => keys.map((key) => rowCell(record, key)))];
+}
+
+function rowCell(record: Record<string, unknown>, key: string): string {
+  const direct = firstText(record, [key]);
+  if (direct) return clip(direct, 200);
+  if (key === "from" || key === "sender") return clip(headerValue(record, ["from", "sender"]), 200);
+  if (key === "subject") return clip(headerValue(record, ["subject"]), 200);
+  if (key === "date") return clip(headerValue(record, ["date"]), 80);
+  return "";
+}
+
 export function fieldGaps(input: { args: Record<string, unknown>; required?: string[]; missing?: string[] }): FieldGap[] {
   const needed = new Set<string>([...(input.required ?? []), ...(input.missing ?? [])]);
   for (const [field, value] of Object.entries(input.args)) {
@@ -211,7 +405,7 @@ export function isSelfField(field: string, description = ""): boolean {
   return false;
 }
 
-const SELF_TOOL = /(^|_)(GET_ME|WHOAMI|GET_USER_INFO|GET_CURRENT_USER|GET_MY_INFO|GET_PROFILE|GET_ACCOUNT|LIST_ACCOUNTS|LIST_PAGES|LIST_USERS)$/;
+const SELF_TOOL = /(^|_)(GET_THE_AUTHENTICATED_USER|GET_AUTHENTICATED_USER|AUTHENTICATED_USER|GET_ME|WHOAMI|GET_USER_INFO|GET_CURRENT_USER|GET_MY_INFO|GET_PROFILE|GET_ACCOUNT|LIST_ACCOUNTS|LIST_PAGES|LIST_USERS)$/;
 
 /** A read tool that returns the connected user or their accounts. Matched by name, not by app. */
 export function chooseSelfTool(tools: ListedTool[]): ListedTool | null {
@@ -223,7 +417,7 @@ export function chooseSelfTool(tools: ListedTool[]): ListedTool | null {
   });
   const rank = (slug: string) => {
     const name = slug.toUpperCase();
-    if (/GET_ME|WHOAMI|GET_CURRENT_USER|GET_MY_INFO/.test(name)) return 0;
+    if (/GET_THE_AUTHENTICATED_USER|GET_AUTHENTICATED_USER|AUTHENTICATED_USER|GET_ME|WHOAMI|GET_CURRENT_USER|GET_MY_INFO/.test(name)) return 0;
     if (/GET_USER_INFO|GET_PROFILE|GET_ACCOUNT/.test(name)) return 1;
     if (/LIST_ACCOUNTS|LIST_PAGES|LIST_USERS/.test(name)) return 2;
     return 3;
@@ -240,8 +434,10 @@ export function optionsFromAccount(account: unknown): { id: string; label: strin
   if (found.length) return found.slice(0, 8);
   for (const bag of records) {
     const id = firstText(bag, ["ig_user_id", "user_id", "account_id", "page_id", "channel_id", "id"]);
-    const label = firstText(bag, ["username", "name", "title", "label", "display_name"]);
+    const label = firstText(bag, ["username", "login", "name", "title", "label", "display_name", "screen_name"]);
     if (id && label && id !== label && !id.startsWith("ca_")) return [{ id, label }];
+    const login = firstText(bag, ["login", "username", "screen_name"]);
+    if (login && !login.startsWith("ca_")) return [{ id: login, label }];
   }
   return [];
 }
@@ -285,18 +481,9 @@ export function confirmLine(steps: { appName: string; title: string; writes?: bo
 }
 
 export function presentItems(data: unknown): ResultItem[] {
-  const groups = collectRecords(data);
+  const groups = collectRecords(data).filter((records) => !isHeaderList(records) && scoreRecords(records) > 0);
   const best = groups.sort((a, b) => scoreRecords(b) - scoreRecords(a))[0] ?? [];
-  return best.slice(0, 8).flatMap((record) => {
-    const title = firstText(record, ["subject", "name", "title", "summary"]);
-    const who = person(record);
-    const when = whenOf(record);
-    const snippet = firstText(record, ["snippet", "preview", "text", "body", "description"]);
-    const subtitle = [who, when, snippet && snippet !== title ? snippet : ""].filter(Boolean).join(" · ");
-    const shown = title || snippet;
-    if (!shown) return [];
-    return [{ title: clip(shown, 80), subtitle: clip(subtitle === shown ? "" : subtitle, 120) }];
-  });
+  return best.slice(0, 8).flatMap((record) => itemFrom(record));
 }
 
 export function resultLink(data: unknown): string | null {
@@ -482,11 +669,12 @@ export async function runLiveSteps(
       return;
     }
     emit({ type: "step", step_id: step.id, status: "running", text: runningLine(step), items: [], link: null, field: null });
-    const args = resolveBindings(step.args, outputs);
-    if (!isRecord(args)) {
+    const resolved = resolveBindings(step.args, outputs);
+    if (!isRecord(resolved)) {
       emit({ type: "step", step_id: step.id, status: "failed", text: "That step didn't go through.", items: [], link: null, field: null });
       return;
     }
+    const args = Object.fromEntries(Object.entries(resolved).map(([key, value]) => [key, coerceArg(key, value)]));
     const result = await execute(step.tool, args);
     if (!result.ok) {
       const explained = explainFailure(result.error, { appName: step.appName, args });
@@ -504,6 +692,7 @@ export async function runLiveSteps(
 function isSatisfied(field: string, value: unknown): boolean {
   if (value === undefined || value === null || value === "") return false;
   if (typeof value === "string" && isBinding(value)) return true;
+  if (typeof value === "string" && isSelfField(field) && isLogin(value)) return true;
   if (typeof value === "string" && isIdField(field)) return looksResolvedId(value);
   if (typeof value === "string") return value.trim().length > 0;
   return true;
@@ -538,7 +727,50 @@ function collectRecords(data: unknown): Record<string, unknown>[][] {
 }
 
 function scoreRecords(records: Record<string, unknown>[]): number {
-  return records.reduce((score, record) => score + (firstText(record, ["subject", "name", "title", "snippet"]) ? 2 : 0), 0);
+  if (isHeaderList(records)) return -1;
+  return records.reduce((score, record) => {
+    if (isHeaderRecord(record)) return score;
+    const human = firstText(record, ["subject", "title", "snippet", "sender", "from", "login"]) || headerValue(record, ["subject", "from", "sender"]);
+    return score + (human ? 3 : 0);
+  }, 0);
+}
+
+function itemFrom(record: Record<string, unknown>): ResultItem[] {
+  if (isHeaderRecord(record)) return [];
+  const title = firstText(record, ["subject", "title", "summary", "login"]) || headerValue(record, ["subject", "title"]) || (!isHeaderRecord(record) ? firstText(record, ["name"]) : "");
+  const who = person(record) || headerValue(record, ["from", "sender"]);
+  const when = whenOf(record) || whenOf({ date: headerValue(record, ["date"]) });
+  const snippet = firstText(record, ["snippet", "preview", "text", "body", "description"]);
+  const subtitle = [who, when, snippet && snippet !== title ? snippet : ""].filter(Boolean).join(" · ");
+  const shown = title || snippet;
+  if (!shown) return [];
+  return [{ title: clip(shown, 80), subtitle: clip(subtitle === shown ? "" : subtitle, 120) }];
+}
+
+function isHeaderList(records: Record<string, unknown>[]): boolean {
+  return records.length > 0 && records.every((record) => isHeaderRecord(record));
+}
+
+function isHeaderRecord(record: Record<string, unknown>): boolean {
+  const keys = Object.keys(record).map((key) => key.toLowerCase());
+  const pair = (keys.includes("name") || keys.includes("key")) && keys.includes("value");
+  const human = keys.some((key) => ["subject", "snippet", "sender", "from", "title", "login", "id"].includes(key));
+  return pair && !human;
+}
+
+function headerValue(record: Record<string, unknown>, names: string[]): string {
+  const bags = [record.headers, isRecord(record.payload) ? record.payload.headers : undefined];
+  for (const bag of bags) {
+    if (!Array.isArray(bag)) continue;
+    for (const item of bag) {
+      if (!isRecord(item)) continue;
+      const name = firstText(item, ["name", "key"]).toLowerCase();
+      if (!names.includes(name)) continue;
+      const value = firstText(item, ["value", "val"]);
+      if (value) return value;
+    }
+  }
+  return "";
 }
 
 function person(record: Record<string, unknown>): string {

@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { asPlan } from "./automatia";
 import {
+  acceptTypedPick,
   allowAnotherRun,
   approvalRowsFromPlan,
   askedForListener,
   askForField,
+  chooseCreateTool,
   chooseListTool,
   chooseSelfTool,
+  coerceArg,
+  enumDecision,
   fieldDescriptions,
   isSelfField,
   optionsFromAccount,
@@ -17,12 +21,16 @@ import {
   explainFailure,
   extractOptions,
   fieldGaps,
+  idFromLink,
+  isEnumField,
   isIdField,
   matchOption,
+  namedLogin,
   needsExplicitApproval,
   normalizeListedTool,
   parseLiveRun,
   presentItems,
+  resourceName,
   publicRunError,
   resolveBindings,
   resultCopy,
@@ -210,6 +218,64 @@ test("own-account ids are filled from the signed-in user, not typed", () => {
   assert.equal(askForField("page_id", "Facebook", "Your page"), "Which Facebook page should I use?");
   assert.equal(fieldDescriptions({ input_parameters: { properties: { ig_user_id: { type: "string", description: "Your Instagram account" } } } }).ig_user_id, "Your Instagram account");
   assert.doesNotMatch(askForField("ig_user_id", "Instagram", "publish the media"), /ig user/i);
+});
+
+test("an empty account list accepts a typed login instead of rejecting it", () => {
+  assert.equal(namedLogin("Check my GitHub for PRs waiting on davolu"), "davolu");
+  assert.equal(namedLogin("PRs for me"), "");
+  const empty = acceptTypedPick({ typed: "davolu", options: [], field: "owner" });
+  assert.deepEqual(empty, { value: "davolu", display: "davolu" });
+  const matched = acceptTypedPick({ typed: "davolu", options: [{ id: "davolu", label: "davolu" }], field: "owner" });
+  assert.equal(matched?.value, "davolu");
+  assert.equal(acceptTypedPick({ typed: "someone", options: [{ id: "ada", label: "Ada" }], field: "spreadsheet_id" }), null);
+  const auth: ListedTool = { slug: "APP_GET_THE_AUTHENTICATED_USER", description: "The authenticated user", required: [], queryArg: null, outputHasIdentity: true };
+  const listed: ListedTool = { slug: "APP_LIST_ACCOUNTS", description: "Accounts", required: [], queryArg: null, outputHasIdentity: true };
+  assert.equal(chooseSelfTool([listed, auth])?.slug, auth.slug);
+  assert.deepEqual(optionsFromAccount({ id: "ca_1", state: { val: { login: "davolu" } } }), [{ id: "davolu", label: "davolu" }]);
+});
+
+test("resource fields stay pickers, enums pick themselves, and rows stay lists", () => {
+  assert.equal(isIdField("spreadsheet_id"), true);
+  assert.equal(isIdField("file_id"), true);
+  assert.equal(isEnumField("valueInputOption"), true);
+  assert.equal(isEnumField("spreadsheet_id"), false);
+  assert.deepEqual(enumDecision({ enum: ["RAW", "USER_ENTERED"], description: "How the values are written" }), { mode: "fill", value: "USER_ENTERED" });
+  assert.deepEqual(enumDecision({ enum: ["PRIVATE", "PUBLIC"] }), { mode: "chips", options: ["PRIVATE", "PUBLIC"] });
+  assert.equal(idFromLink("https://docs.google.com/spreadsheets/d/1b5dYlAES_abc/edit"), "1b5dYlAES_abc");
+  assert.equal(resourceName("Check my Gmail for emails titled FNOL and update the sheet", "spreadsheet_id"), "FNOL emails");
+  assert.deepEqual(coerceArg("values", [{ from: "Ada", subject: "FNOL", date: "2026-11-28", snippet: "claim" }]), [
+    ["From", "Subject", "Date", "Snippet"],
+    ["Ada", "FNOL", "2026-11-28", "claim"],
+  ]);
+  assert.deepEqual(coerceArg("values", "hello"), [["hello"]]);
+  assert.equal(coerceArg("text", "hello"), "hello");
+  const created = chooseCreateTool(
+    [{ slug: "APP_CREATE_SPREADSHEET", description: "Create a spreadsheet", required: ["title"], queryArg: null, outputHasIdentity: true }],
+    "spreadsheet_id",
+  );
+  assert.equal(created?.slug, "APP_CREATE_SPREADSHEET");
+});
+
+test("result cards use messages, not header names", () => {
+  const items = presentItems({
+    messages: [
+      {
+        snippet: "Please pay",
+        payload: {
+          headers: [
+            { name: "Received", value: "by mx" },
+            { name: "From", value: "Ada <ada@example.com>" },
+            { name: "Subject", value: "Invoice 12" },
+            { name: "Date", value: "2026-11-28" },
+            { name: "ARC-Seal", value: "i=1" },
+          ],
+        },
+      },
+    ],
+  });
+  assert.equal(items[0]?.title, "Invoice 12");
+  assert.match(items[0]?.subtitle ?? "", /Ada/);
+  assert.doesNotMatch(items.map((item) => item.title).join(" "), /ARC-Seal|Received/);
 });
 
 test("approval rows and the hourly cap stay explicit", () => {

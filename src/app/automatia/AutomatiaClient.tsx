@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
 import { isComposioConnectUrl } from "@/lib/connect-url";
-import { askedForListener, askForField, confirmLine, fieldGaps, looksResolvedId, matchOption } from "@/lib/automatia-live";
+import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
 import { assistantOpening, connectedLine, planApps, publicPlannerError, prefersSuggest, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
 
@@ -702,7 +702,7 @@ export function AutomatiaClient() {
     if (!plan || activeQuestion(plan) || stage !== "gaps") return;
     let stop = false;
     const steps = plan.steps.map((step) => ({ id: step.id, title: step.title, tool: step.tool, app: step.app, missing: step.missing, args: mergedArgs(step, fills) }));
-    void fetch("/api/automatia/gaps", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ steps }) })
+    void fetch("/api/automatia/gaps", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ steps, request }) })
       .then(async (response) => (response.ok ? response.json() : { gaps: localGaps(plan, fills) }))
       .then((data: { gaps?: { step_id?: string; field?: string; pick?: boolean; label?: string; options?: { id?: string; label?: string }[] }[]; filled?: { step_id?: string; field?: string; value?: string; display?: string }[] }) => {
         if (stop) return;
@@ -878,16 +878,18 @@ function lineFor(plan: Plan, fills: { stepId: string; field: string; value: stri
 }
 
 async function resolvePick(ask: FieldAsk, value: string, display: string): Promise<{ value: string; display: string } | null> {
-  if (looksResolvedId(value)) return { value, display: display || value };
+  const typed = display || value;
+  if (ask.options && ask.options.length === 0) return acceptTypedPick({ typed, options: [], field: ask.field });
   const response = await fetch("/api/automatia/options", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ toolkit: ask.appSlug, name: ask.appName, field: ask.field, label: ask.label, query: display.replace(/^#/, "") }),
+    body: JSON.stringify({ toolkit: ask.appSlug, name: ask.appName, field: ask.field, label: ask.label, query: typed.replace(/^#/, "") }),
   });
-  const data = (await response.json().catch(() => null)) as { options?: { id?: string; label?: string }[] } | null;
+  const data = (await response.json().catch(() => null)) as { mode?: string; value?: string; label?: string; options?: { id?: string; label?: string }[] } | null;
+  if (data?.mode === "fill" && data.value) return { value: data.value, display: data.label || data.value };
   const options = (data?.options ?? []).flatMap((option) => (option.id && option.label ? [{ id: option.id, label: option.label }] : []));
-  const hit = matchOption(display || value, options);
-  return hit ? { value: hit.id, display: hit.label } : null;
+  if (!response.ok || data?.mode === "link" || data?.mode === "skip" || data?.mode === "type") return acceptTypedPick({ typed, options, field: ask.field });
+  return acceptTypedPick({ typed, options, field: ask.field });
 }
 
 async function call(body: Record<string, unknown>, waitMs: number): Promise<CallResult> {
