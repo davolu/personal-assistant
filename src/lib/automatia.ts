@@ -195,6 +195,17 @@ const VAGUE_NOUN = /\b(?:an?|the|my|our)\s+(?:[\w'-]+\s+){0,4}(?:agents?|assista
 const VAGUE_SOMETHING = /\b(?:something|a way|a setup)\s+(?:that|which|to)\b/i;
 
 /** Capability-style requests are the ones /suggest turns into an offer. Concrete requests stay on /plan. */
+/** A follow-up changes the open plan only when it points at a step. A finished run always starts fresh. */
+export function isPlanEdit(text: string, finished = false): boolean {
+  if (finished) return false;
+  const message = text.trim();
+  if (/\bstep\s+\d+\b/i.test(message)) return true;
+  if (/\b(change|swap|replace|remove|delete|drop|skip)\b/i.test(message) && /\b(step|app|that|it|this)\b/i.test(message)) return true;
+  if (/\binstead\b/i.test(message)) return true;
+  if (/\balso\s+(send|post|add|include|share|save)\b/i.test(message)) return true;
+  return false;
+}
+
 export function prefersSuggest(text: string): boolean {
   const trimmed = text.trim();
   return VAGUE_START.test(trimmed) || VAGUE_NOUN.test(trimmed) || VAGUE_SOMETHING.test(trimmed);

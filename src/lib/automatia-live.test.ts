@@ -7,6 +7,7 @@ import {
   approvalRowsFromPlan,
   askedForListener,
   askForField,
+  chooseAppendTool,
   chooseCreateTool,
   chooseListTool,
   chooseSelfTool,
@@ -25,6 +26,7 @@ import {
   isEnumField,
   isIdField,
   matchOption,
+  needsRowFollowUp,
   namedLogin,
   needsExplicitApproval,
   normalizeListedTool,
@@ -261,16 +263,11 @@ test("resource fields stay pickers, enums pick themselves, and rows stay lists",
 
 test("a created sheet gets the request name, the new id, and a real row count", () => {
   const request = "Check my Gmail for emails titled FNOL and add them to a Google Sheet";
-  const mail = {
-    tool: "APP_FETCH_EMAILS",
-    title: "Fetch emails",
-    text: "emails titled FNOL",
-    args: { query: "" },
-  };
-  const searched = prepareStepArgs(mail, {}, request);
+  const searched = prepareStepArgs({ tool: "GMAIL_FETCH_EMAILS", title: "Get items", text: "", args: { query: "FNOL", max_results: 1 } }, {}, request);
   assert.equal(searched?.query, "subject:FNOL");
   assert.equal(searched?.max_results, 25);
-  const created = prepareStepArgs({ tool: "APP_CREATE_SPREADSHEET", title: "Create spreadsheet", text: "", args: { title: "" } }, {}, request);
+  assert.equal(searched?.maxResults, 25);
+  const created = prepareStepArgs({ tool: "APP_CREATE_SPREADSHEET", title: "Create spreadsheet", text: "", args: { title: "New spreadsheet" } }, {}, request);
   assert.equal(created?.title, "FNOL emails");
   const prior = { s2: { spreadsheetId: "sheet_123456", sheets: [{ properties: { title: "Tab A" } }], spreadsheetUrl: "https://docs.google.com/spreadsheets/d/sheet_123456/edit" } };
   const messages = [{ from: "Railway", subject: "Build failed for fnol-desk", date: "2026-11-26", snippet: "The build failed" }];
@@ -293,6 +290,12 @@ test("a created sheet gets the request name, the new id, and a real row count", 
   assert.equal(confirmedRowCount({ updates: { updatedRows: 2 } }), 2);
   assert.equal(resultLink({ spreadsheetId: "sheet_123456" }), "https://docs.google.com/spreadsheets/d/sheet_123456/edit");
   assert.equal(resultLink({ webViewLink: "https://docs.google.com/spreadsheets/d/sheet_123456/edit" }), "https://docs.google.com/spreadsheets/d/sheet_123456/edit");
+  assert.equal(needsRowFollowUp([{ tool: "APP_CREATE_SPREADSHEET", title: "Create spreadsheet" }], request), true);
+  assert.equal(needsRowFollowUp([{ tool: "APP_CREATE_SPREADSHEET", title: "Create" }, { tool: "APP_VALUES_APPEND", title: "Add row" }], request), false);
+  assert.equal(chooseAppendTool([
+    { slug: "APP_BATCH_UPDATE", description: "Update", required: [], queryArg: null, outputHasIdentity: false },
+    { slug: "APP_VALUES_APPEND", description: "Append rows", required: [], queryArg: null, outputHasIdentity: false },
+  ])?.slug, "APP_VALUES_APPEND");
 });
 
 test("result cards use messages, not header names", () => {

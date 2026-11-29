@@ -35,6 +35,7 @@ import {
   optionalInitial,
   paramLabel,
   planningLine,
+  isPlanEdit,
   prefersSuggest,
   publicHelp,
   questionPrefill,
@@ -56,6 +57,12 @@ test("concrete requests use /plan and vague ones use /suggest", () => {
   assert.equal(prefersSuggest(VAGUE), true);
   assert.equal(prefersSuggest("help me stay on top of work"), true);
   assert.equal(prefersSuggest("Send an email to ada@example.com with the subject Hello"), false);
+  assert.equal(isPlanEdit("Any PR on GitHub pending on me", true), false);
+  assert.equal(isPlanEdit("Any PR on GitHub pending on me", false), false);
+  assert.equal(isPlanEdit("change step 2 to use a different sheet"), true);
+  assert.equal(isPlanEdit("use #random instead"), true);
+  assert.equal(isPlanEdit("also send to the team"), true);
+  assert.equal(isPlanEdit("change step 2", true), false);
 });
 
 test("plan and suggest bodies stay dry-run and schema-free", () => {
