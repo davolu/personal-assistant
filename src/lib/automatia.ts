@@ -596,6 +596,73 @@ export function cleanAppSlugs(value: unknown): string[] {
   return [...new Set(slugs)].slice(0, 12);
 }
 
+export type ComposerPart =
+  | { kind: "text"; value: string }
+  | { kind: "chip"; name: string; slug: string; logo: string | null };
+
+export function composerDocument(parts: ComposerPart[]): { text: string; apps: string[] } {
+  let text = "";
+  const apps: string[] = [];
+  for (const part of parts) {
+    if (part.kind === "text") {
+      if (!part.value) continue;
+      if (text && !/\s$/.test(text) && !/^\s/.test(part.value)) text += " ";
+      text += part.value;
+      continue;
+    }
+    if (text && !/\s$/.test(text)) text += " ";
+    text += part.name;
+    if (part.slug) apps.push(part.slug);
+  }
+  return { text, apps: [...new Set(apps)] };
+}
+
+export function wordBefore(value: string, caret: number): string {
+  const end = Math.max(0, Math.min(caret, value.length));
+  return value.slice(0, end).match(/[A-Za-z0-9]+$/)?.[0] ?? "";
+}
+
+export function insertComposerChip(
+  parts: ComposerPart[],
+  active: number,
+  caret: number,
+  app: { name: string; slug: string; logo: string | null },
+): { parts: ComposerPart[]; active: number; caret: number } {
+  const current = parts[active];
+  const value = current?.kind === "text" ? current.value : "";
+  const end = Math.max(0, Math.min(caret, value.length));
+  const word = wordBefore(value, end);
+  const before = value.slice(0, end - word.length);
+  const after = value.slice(end);
+  const next = [...parts];
+  const inserted: ComposerPart[] = [];
+  if (before) inserted.push({ kind: "text", value: before });
+  inserted.push({ kind: "chip", name: app.name, slug: app.slug, logo: app.logo });
+  inserted.push({ kind: "text", value: after });
+  next.splice(active, current?.kind === "text" ? 1 : 0, ...inserted);
+  return { parts: next, active: active + inserted.length - 1, caret: 0 };
+}
+
+export function deleteComposerChip(
+  parts: ComposerPart[],
+  active: number,
+): { parts: ComposerPart[]; active: number; caret: number } | null {
+  const current = parts[active];
+  if (!current || current.kind !== "text" || active === 0) return null;
+  const previous = parts[active - 1];
+  if (!previous || previous.kind !== "chip") return null;
+  const earlier = parts[active - 2];
+  const merged = earlier?.kind === "text" ? earlier.value + current.value : current.value;
+  const start = earlier?.kind === "text" ? active - 2 : active - 1;
+  const next = [...parts];
+  next.splice(start, active - start + 1, { kind: "text", value: merged });
+  return { parts: next, active: start, caret: merged.length - current.value.length };
+}
+
+export function isImeKey(input: { isComposing: boolean; keyCode: number; key: string }): boolean {
+  return input.isComposing || input.keyCode === 229 || input.key === "Unidentified" || input.key === "Process";
+}
+
 export function matchApps(word: string, apps: AppSuggestion[], limit = 6): AppSuggestion[] {
   const query = word.trim().toLowerCase();
   if (query.length < 2) return [];

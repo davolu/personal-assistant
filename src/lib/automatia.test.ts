@@ -10,8 +10,13 @@ import {
   cleanAppSlugs,
   insertToken,
   appsSearchPath,
+  composerDocument,
+  deleteComposerChip,
+  insertComposerChip,
+  isImeKey,
   matchApps,
   orderedSubfields,
+  wordBefore,
   parseAppCatalog,
   publicPlannerError,
   subfieldSeed,
@@ -186,12 +191,36 @@ test("automatia is an inner page and its copy does not name a model", () => {
   assert.match(chat, /data-automatia-composer/);
   assert.match(chat, /Type a message…/);
   assert.doesNotMatch(`${page}\n${chat}`, /COMPOSIO_API_KEY/);
+  assert.match(chat, /<textarea/);
+  assert.match(chat, /isImeKey/);
+  assert.doesNotMatch(chat, /contentEditable/);
   assert.doesNotMatch(chat, /skip Trello/);
   assert.doesNotMatch(chat, /action:\s*"save"/);
   assert.match(route, /catalog/);
   assert.match(route, /AUTOMATIA_API_URL/);
   assert.match(route, /AUTOMATIA_API_KEY/);
   assert.match(route, /X-API-Key/);
+});
+
+test("a picked app chip leaves a real text field the caret can type into", () => {
+  const gmail = { name: "Gmail", slug: "gmail", logo: null };
+  const picked = insertComposerChip([{ kind: "text", value: "Save it in Gma" }], 0, 15, gmail);
+  assert.equal(picked.caret, 0);
+  const field = picked.parts[picked.active];
+  assert.equal(field?.kind, "text");
+  assert.equal(field?.kind === "text" ? field.value : "missing", "");
+  const typed = picked.parts.map((part, index) => (index === picked.active && part.kind === "text" ? { ...part, value: " and Slack" } : part));
+  const doc = composerDocument(typed);
+  assert.equal(doc.text, "Save it in Gmail and Slack");
+  assert.deepEqual(doc.apps, ["gmail"]);
+  assert.equal(wordBefore(" and Slack", 0), "");
+  assert.equal(wordBefore(" and Sla", 8), "Sla");
+  const removed = deleteComposerChip(picked.parts, picked.active);
+  assert.equal(removed && composerDocument(removed.parts).text, "Save it in ");
+  assert.equal(deleteComposerChip([{ kind: "text", value: "Hi" }], 0), null);
+  assert.equal(isImeKey({ isComposing: false, keyCode: 229, key: "Unidentified" }), true);
+  assert.equal(isImeKey({ isComposing: true, keyCode: 13, key: "Enter" }), true);
+  assert.equal(isImeKey({ isComposing: false, keyCode: 13, key: "Enter" }), false);
 });
 
 test("typing an app name suggests that app and a plan can carry its slug", () => {
