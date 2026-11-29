@@ -4,15 +4,18 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { toolkitLogo } from "@/lib/toolkits";
 import {
   actionCard,
-  answerDisplay,
+  answerParts,
   blockedMessage,
   blocksSteps,
   buttonEnabled,
   chatFrames,
   displayDate,
+  insertToken,
+  isObjectQuestion,
   isOffer,
   optionalInitial,
   planVariables,
+  plainSuggestion,
   planningLine,
   publicHelp,
   questionPrefill,
@@ -27,8 +30,11 @@ import {
   type SwapList,
   type UiOptionalField,
   type UiQuestion,
+  type UiSubfield,
   type UiVariable,
 } from "@/lib/automatia";
+
+const BUBBLE = "w-full min-w-0 max-w-xl";
 
 const ACTION_TONES = ["bg-blue text-white", "bg-green text-ink", "bg-coral text-ink", "bg-yellow text-ink"] as const;
 
@@ -100,7 +106,7 @@ export function ChatView({
   offerBusy: boolean;
   onDraft: (value: string) => void;
   onSend: (text: string) => void;
-  onAnswer: (question: UiQuestion, value: string | number | boolean, display: string) => void;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
   onOptional: (stepId: string, field: string, value: string | number | boolean) => void;
   onRun: () => void;
   onCancel: () => void;
@@ -122,9 +128,30 @@ export function ChatView({
   }, [openStep, plan]);
 
   useEffect(() => {
+    const node = threadRef.current;
+    if (!node) return;
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    endRef.current?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "end" });
+    node.scrollTo({ top: node.scrollHeight, behavior: reduce ? "auto" : "smooth" });
   }, [frames.length, loading, plan?.session_id]);
+
+  useEffect(() => {
+    const thread = threadRef.current;
+    if (!thread) return;
+    const fit = () => {
+      const cards = thread.querySelectorAll("[data-question-card]");
+      const card = cards[cards.length - 1];
+      if (!(card instanceof HTMLElement)) return;
+      const overflow = card.getBoundingClientRect().bottom - thread.getBoundingClientRect().bottom;
+      if (overflow > 0) thread.scrollTop += overflow + 12;
+    };
+    const viewport = window.visualViewport;
+    viewport?.addEventListener("resize", fit);
+    window.addEventListener("resize", fit);
+    return () => {
+      viewport?.removeEventListener("resize", fit);
+      window.removeEventListener("resize", fit);
+    };
+  }, [frames.length]);
 
   return (
     <div className="automatia-frame mx-auto flex w-full max-w-3xl flex-col px-3 pt-3 md:px-5 md:pt-6">
@@ -146,13 +173,13 @@ export function ChatView({
         </div>
       </header>
 
-      <div ref={threadRef} className="automatia-thread mt-4 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pb-2 md:mt-5" aria-live="polite">
+      <div ref={threadRef} data-automatia-thread className="automatia-thread mt-4 flex min-h-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto overscroll-contain px-0.5 pb-3 md:mt-5" aria-live="polite">
         {frames.length === 0 && <EmptyState onExample={onExample} />}
         {frames.map((frame, index) => {
-          if (frame.type === "user") return <UserBubble key={`user-${index}`} text={frame.text} small={frame.small} />;
+          if (frame.type === "user") return <UserBubble key={`user-${index}`} text={frame.text} small={frame.small} plan={plan} />;
           if (frame.type === "summary") {
             return (
-              <div key="summary" className="flex max-w-xl flex-col gap-2">
+              <div key="summary" className={`flex flex-col gap-2 ${BUBBLE}`}>
                 <SummaryBubble plan={plan} selected={openStep} onOpen={setOpenStep} />
                 {plan && isOffer(plan) && !blocksSteps(plan) && (
                   <div className="flex flex-col gap-2 sm:flex-row">
@@ -171,7 +198,7 @@ export function ChatView({
           if (frame.type === "question") {
             return (
               <QuestionBubble
-                key={frame.question.id}
+                key={frame.key}
                 question={frame.question}
                 locked={frame.locked}
                 plan={plan}
@@ -267,7 +294,7 @@ function SummaryBubble({ plan, selected, onOpen }: { plan: Plan | null; selected
   const strip = summaryStrip(plan);
   if (!strip) {
     return (
-      <div className="chat-rise surface max-w-xl p-5">
+      <div className={`chat-rise surface p-5 ${BUBBLE}`}>
         <h2 className="text-xl font-bold">{blockedMessage(plan)}</h2>
         <p className="mt-1 text-sm text-muted">Nothing was run.</p>
       </div>
@@ -275,7 +302,7 @@ function SummaryBubble({ plan, selected, onOpen }: { plan: Plan | null; selected
   }
   let actionIndex = 0;
   return (
-    <div className="chat-rise surface max-w-xl p-4 md:p-5">
+    <div className={`chat-rise surface p-4 md:p-5 ${BUBBLE}`}>
       <p className="text-lg font-bold">{strip.text}</p>
       <div className="automatia-strip mt-3 flex items-start gap-1 overflow-x-auto pb-1">
         {strip.steps.map((step, index) => {
@@ -321,7 +348,7 @@ function TriggerBubble({ plan }: { plan: Plan | null }) {
   const strip = summaryStrip(plan)?.steps.find((step) => step.kind === "trigger");
   const name = strip?.app?.name || "App";
   return (
-    <div className="chat-rise block-yellow max-w-xl p-4 md:p-5">
+    <div className={`chat-rise block-yellow p-4 md:p-5 ${BUBBLE}`}>
       <div className="flex items-center gap-3">
         <span className="grid size-11 place-items-center rounded-2xl bg-white/80">
           <AppIcon name={name} logo={strip?.app?.logo} />
@@ -344,15 +371,15 @@ function QuestionBubble({
   locked: boolean;
   plan: Plan | null;
   disabled: boolean;
-  onAnswer: (question: UiQuestion, value: string | number | boolean, display: string) => void;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
 }) {
   if (locked) {
-    return <p className="chat-rise max-w-xl text-sm font-medium text-muted">{question.label}</p>;
+    return <p className={`chat-rise text-sm font-medium text-muted ${BUBBLE}`}>Asked · {question.label}</p>;
   }
   const help = publicHelp(question.help);
   const variables = question.variables.length > 0 ? question.variables : plan ? planVariables(plan) : [];
   return (
-    <div className="chat-rise surface max-w-xl p-4">
+    <div data-question-card className={`chat-rise surface p-4 ${BUBBLE}`} onFocus={keepCardVisible}>
       {question.app && <p className="text-sm font-semibold text-muted">{question.app}</p>}
       <h2 className="mt-1 text-xl font-bold">{question.label}</h2>
       {help && <p className="mt-1 text-sm leading-relaxed text-muted">{help}</p>}
@@ -373,9 +400,12 @@ function QuestionControl({
   variables: UiVariable[];
   disabled: boolean;
   plan: Plan | null;
-  onAnswer: (question: UiQuestion, value: string | number | boolean, display: string) => void;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
 }) {
-  const suggestion = typeof question.suggestion === "string" && question.suggestion.trim() ? question.suggestion : "";
+  const suggestion = plainSuggestion(question);
+  if (isObjectQuestion(question)) {
+    return <ObjectAnswer question={question} variables={variables} suggestion={suggestion} disabled={disabled} onAnswer={onAnswer} />;
+  }
   if (question.kind === "choice") {
     return (
       <div className="mt-3 flex flex-wrap gap-2">
@@ -402,8 +432,8 @@ function QuestionControl({
       variables={variables}
       suggestion={suggestion}
       disabled={disabled}
-      onCommit={(value) => onAnswer(question, value, plan ? answerDisplay(value, plan) : value)}
-      onAccept={() => suggestion && onAnswer(question, suggestion, plan ? answerDisplay(suggestion, plan) : suggestion)}
+      onCommit={(value) => onAnswer(question, value, value)}
+      onAccept={() => suggestion && onAnswer(question, suggestion, suggestion)}
     />
   );
 }
@@ -431,13 +461,11 @@ function TextAnswer({
     const node = field.current;
     const start = node?.selectionStart ?? value.length;
     const end = node?.selectionEnd ?? value.length;
-    const gap = start > 0 && value[start - 1] !== " " ? " " : "";
-    const next = `${value.slice(0, start)}${gap}${token}${value.slice(end)}`;
-    setValue(next);
-    const caret = start + gap.length + token.length;
+    const next = insertToken(value, start, end, token);
+    setValue(next.value);
     requestAnimationFrame(() => {
       node?.focus();
-      node?.setSelectionRange(caret, caret);
+      node?.setSelectionRange(next.caret, next.caret);
     });
   }
   return (
@@ -453,7 +481,7 @@ function TextAnswer({
       </label>
       <textarea id={id} ref={field} value={value} rows={2} disabled={disabled} onChange={(event) => setValue(event.target.value)} className="w-full resize-y rounded-2xl border border-line bg-ground px-3 py-2 text-base outline-none focus-visible:border-ink disabled:opacity-60" />
       {variables.length > 0 && (
-        <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
+        <div className="mt-2 flex flex-wrap gap-2 px-0.5">
           {variables.map((variable) => (
             <button key={variable.token} type="button" className="shrink-0 rounded-full bg-accent-soft px-3 py-2 text-xs font-semibold text-accent-dark disabled:opacity-60" disabled={disabled} onClick={() => insert(variable.token)}>
               {variable.label}
@@ -543,7 +571,7 @@ function ActionBubble({ plan, busy, onRun, onCancel }: { plan: Plan; busy: boole
   const canCancel = card ? buttonEnabled(card, "cancel") : true;
   const saveReady = buttonEnabled(card, "save");
   return (
-    <div className="chat-rise max-w-xl rounded-[1.75rem] bg-panel p-4 shadow-[var(--shadow-card)] ring-1 ring-line md:p-5">
+    <div className={`chat-rise rounded-[1.75rem] bg-panel p-4 shadow-[var(--shadow-card)] ring-1 ring-line md:p-5 ${BUBBLE}`}>
       <p className="kicker">Ready to check</p>
       <h2 className="mt-2 text-2xl font-bold">{text}</h2>
       {risk && <p className="mt-2 rounded-2xl bg-gold-soft px-3 py-2 text-sm font-medium text-gold">{risk}</p>}
@@ -573,7 +601,7 @@ function RunReplay({ results }: { results: RunView[] }) {
     return () => window.clearTimeout(timer);
   }, [shown, results]);
   return (
-    <div className="flex max-w-xl flex-col gap-2">
+    <div className={`flex flex-col gap-2 ${BUBBLE}`}>
       <p className="text-sm font-semibold">Sample run. Nothing was sent.</p>
       {results.slice(0, shown).map((result, index) => (
         <div key={result.step_id} className="chat-rise flex items-start gap-3 rounded-3xl bg-panel p-3 ring-1 ring-line" style={{ animationDelay: `${index * 80}ms` }}>
@@ -592,7 +620,7 @@ function RunReplay({ results }: { results: RunView[] }) {
 
 function ChangeBubble({ text }: { text: string }) {
   return (
-    <div className="chat-rise max-w-xl rounded-3xl bg-mint-soft px-4 py-3 text-sm font-semibold text-mint">
+    <div className={`chat-rise rounded-3xl bg-mint-soft px-4 py-3 text-sm font-semibold text-mint ${BUBBLE}`}>
       {text}
     </div>
   );
@@ -604,17 +632,134 @@ function NoteBubble({ text }: { text: string }) {
 
 function ErrorBubble({ text }: { text: string }) {
   return (
-    <p role="alert" className="chat-rise max-w-xl rounded-3xl bg-danger-soft px-4 py-3 text-sm font-medium text-danger">
+    <p role="alert" className={`chat-rise rounded-3xl bg-danger-soft px-4 py-3 text-sm font-medium text-danger ${BUBBLE}`}>
       {text}
     </p>
   );
 }
 
-function UserBubble({ text, small }: { text: string; small?: boolean }) {
+function UserBubble({ text, small, plan }: { text: string; small?: boolean; plan: Plan | null }) {
+  const parts = small && plan ? answerParts(text, plan) : [{ type: "text" as const, text }];
   return (
-    <div className={`chat-rise ml-auto max-w-[85%] rounded-3xl rounded-br-md px-4 py-2.5 text-sm font-medium leading-relaxed ${small ? "bg-blue text-white" : "bg-ink text-ground"}`}>
-      {text}
+    <div className={`chat-rise ml-auto max-w-[min(85%,36rem)] rounded-3xl rounded-br-md px-4 py-2.5 text-sm font-medium leading-relaxed ${small ? "bg-blue text-white" : "bg-ink text-ground"}`}>
+      {parts.map((part, index) =>
+        part.type === "pill" ? (
+          <span key={index} className="mx-0.5 inline-flex items-center rounded-full bg-white/25 px-2 py-0.5 align-baseline text-xs font-semibold">
+            {part.label}
+          </span>
+        ) : (
+          <span key={index}>{part.text}</span>
+        ),
+      )}
     </div>
+  );
+}
+
+function keepCardVisible(event: { currentTarget: HTMLElement }) {
+  const card = event.currentTarget.closest("[data-question-card]");
+  const thread = event.currentTarget.closest("[data-automatia-thread]");
+  if (!(card instanceof HTMLElement) || !(thread instanceof HTMLElement)) return;
+  window.setTimeout(() => {
+    const overflow = card.getBoundingClientRect().bottom - thread.getBoundingClientRect().bottom;
+    if (overflow > 0) thread.scrollTop += overflow + 12;
+  }, 80);
+}
+
+function ObjectAnswer({
+  question,
+  variables,
+  suggestion,
+  disabled,
+  onAnswer,
+}: {
+  question: UiQuestion;
+  variables: UiVariable[];
+  suggestion: string;
+  disabled: boolean;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
+}) {
+  if (question.subfields.length > 0) {
+    return <SubfieldAnswer question={question} fields={question.subfields} variables={variables} disabled={disabled} onAnswer={onAnswer} />;
+  }
+  return (
+    <TextAnswer
+      initial=""
+      variables={variables}
+      suggestion={suggestion}
+      disabled={disabled}
+      onCommit={(value) => onAnswer(question, value, value)}
+      onAccept={() => suggestion && onAnswer(question, suggestion, suggestion)}
+    />
+  );
+}
+
+function SubfieldAnswer({
+  question,
+  fields,
+  variables,
+  disabled,
+  onAnswer,
+}: {
+  question: UiQuestion;
+  fields: UiSubfield[];
+  variables: UiVariable[];
+  disabled: boolean;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
+}) {
+  const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((field) => [field.field, field.suggestion && !(field.suggestion.trim().startsWith("{") && field.suggestion.includes(":")) ? field.suggestion : ""])));
+  const focus = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const ready = fields.every((field) => !field.required || (values[field.field] ?? "").trim());
+  function insert(token: string) {
+    const node = focus.current;
+    const key = node?.dataset.field;
+    if (!key) return;
+    const current = values[key] ?? "";
+    const start = node?.selectionStart ?? current.length;
+    const end = node?.selectionEnd ?? current.length;
+    const next = insertToken(current, start, end, token);
+    setValues((prev) => ({ ...prev, [key]: next.value }));
+    requestAnimationFrame(() => node?.setSelectionRange(next.caret, next.caret));
+  }
+  return (
+    <form
+      className="mt-3 space-y-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!ready) return;
+        const payload: Record<string, string> = {};
+        const bits: string[] = [];
+        for (const field of fields) {
+          const text = (values[field.field] ?? "").trim();
+          if (!text) continue;
+          payload[field.field] = text;
+          bits.push(`${field.label} ${text}`);
+        }
+        onAnswer(question, payload, bits.join(". "));
+      }}
+    >
+      {fields.map((field) => (
+        <label key={field.field} className="block text-sm font-semibold">
+          {field.label}
+          {field.kind === "number" ? (
+            <input data-field={field.field} inputMode="decimal" value={values[field.field] ?? ""} disabled={disabled} onFocus={(event) => { focus.current = event.currentTarget; }} onChange={(event) => setValues((prev) => ({ ...prev, [field.field]: event.target.value }))} className="mt-1 min-h-11 w-full rounded-full border border-line bg-ground px-4 text-base font-medium outline-none focus-visible:border-ink" />
+          ) : (
+            <textarea data-field={field.field} rows={2} value={values[field.field] ?? ""} disabled={disabled} onFocus={(event) => { focus.current = event.currentTarget; }} onChange={(event) => setValues((prev) => ({ ...prev, [field.field]: event.target.value }))} className="mt-1 w-full resize-y rounded-2xl border border-line bg-ground px-3 py-2 text-base font-medium outline-none focus-visible:border-ink" />
+          )}
+        </label>
+      ))}
+      {variables.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {variables.map((variable) => (
+            <button key={variable.token} type="button" className="rounded-full bg-accent-soft px-3 py-2 text-xs font-semibold text-accent-dark disabled:opacity-60" disabled={disabled} onClick={() => insert(variable.token)}>
+              {variable.label}
+            </button>
+          ))}
+        </div>
+      )}
+      <button type="submit" className="btn-ink disabled:opacity-60" disabled={disabled || !ready}>
+        Send
+      </button>
+    </form>
   );
 }
 
@@ -800,7 +945,7 @@ function OptionalText({
         <input type={kind === "date" ? "date" : "number"} inputMode={kind === "number" ? "decimal" : undefined} value={value} disabled={disabled} onChange={(event) => setValue(event.target.value)} className="min-h-11 w-full rounded-full border border-line bg-panel px-4 text-base outline-none focus-visible:border-ink" />
       )}
       {variables.length > 0 && (
-        <div className="mt-2 flex gap-2 overflow-x-auto">
+        <div className="mt-2 flex flex-wrap gap-2">
           {variables.slice(0, 8).map((variable) => (
             <button key={variable.token} type="button" className="shrink-0 rounded-full bg-accent-soft px-3 py-2 text-xs font-semibold text-accent-dark" disabled={disabled} onClick={() => setValue((current) => `${current}${current && !current.endsWith(" ") ? " " : ""}${variable.token}`)}>
               {variable.label}
