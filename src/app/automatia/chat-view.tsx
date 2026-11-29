@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { SUPPORTED_TOOLKITS, toolkitComposioSlug, toolkitLogo } from "@/lib/toolkits";
-import { approvalRowsFromPlan, confirmLine, contentChip, isIdField } from "@/lib/automatia-live";
+import { approvalRowsFromPlan, askForField, confirmLine, contentChip, isIdField, isSelfField } from "@/lib/automatia-live";
 import {
   actionCard,
   answerParts,
@@ -110,7 +110,7 @@ export function ChatView({
   context?: ChatContext;
   onDraft: (value: string) => void;
   onSend: (text: string, apps: string[]) => void;
-  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string, silent?: boolean) => void;
   onOptional: (stepId: string, field: string, value: string | number | boolean | Record<string, string | number | boolean>) => void;
   onReview: () => void;
   onRun: (approvedIds: string[]) => void;
@@ -575,7 +575,7 @@ function ConnectBubble({ app, status, disabled, onConnect }: { app: PlanApp; sta
       {status !== "unavailable" && status !== "signedout" && (
         <button type="button" className="inline-flex min-h-11 items-center gap-2 self-start rounded-full bg-ink px-3 text-sm font-semibold text-ground disabled:opacity-60" disabled={disabled || status === "pending"} onClick={() => onConnect(app)}>
           <AppIcon name={app.name} logo={app.logo} small />
-          {status === "pending" ? "Connecting…" : "Connect"}
+          {status === "pending" ? "Connecting…" : `Connect ${app.name}`}
         </button>
       )}
     </div>
@@ -591,8 +591,11 @@ function QuestionBubble({
   question: UiQuestion;
   plan: Plan | null;
   disabled: boolean;
-  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string, silent?: boolean) => void;
 }) {
+  if (isSelfField(question.field, `${question.help ?? ""} ${question.label}`) && !isObjectQuestion(question)) {
+    return <SelfQuestion question={question} plan={plan} disabled={disabled} onAnswer={onAnswer} />;
+  }
   const help = publicHelp(question.help);
   const variables = question.variables.length > 0 ? question.variables : plan ? planVariables(plan) : [];
   const object = isObjectQuestion(question);
@@ -835,6 +838,94 @@ function confirmFromPlan(plan: Plan): string {
   );
 }
 
+function SelfQuestion({
+  question,
+  plan,
+  disabled,
+  onAnswer,
+}: {
+  question: UiQuestion;
+  plan: Plan | null;
+  disabled: boolean;
+  onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string, silent?: boolean) => void;
+}) {
+  const toolkit = plan ? questionToolkit(plan, question) : null;
+  const step = plan?.steps.find((item) => item.id === question.step_id);
+  const line = askForField(question.field, toolkit?.name || question.app || "that app", question.help ?? "", step?.title ?? "");
+  const [phase, setPhase] = useState<"lookup" | "choose" | "fallback">("lookup");
+  const [options, setOptions] = useState<{ id: string; label: string }[]>([]);
+  const sent = useRef(false);
+  const answerRef = useRef(onAnswer);
+  const questionRef = useRef(question);
+  answerRef.current = onAnswer;
+  questionRef.current = question;
+  const toolkitSlug = toolkit?.slug ?? "";
+  const toolkitName = toolkit?.name ?? "";
+  useEffect(() => {
+    const current = questionRef.current;
+    if (!toolkitSlug) {
+      setPhase("fallback");
+      return;
+    }
+    let stop = false;
+    void fetch("/api/automatia/options", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ toolkit: toolkitSlug, name: toolkitName, field: current.field, label: line, help: current.help }),
+    })
+      .then(async (response) => (response.ok ? response.json() : { mode: "type" }))
+      .then((data: { mode?: string; value?: string; label?: string; options?: { id?: string; label?: string }[] }) => {
+        if (stop || sent.current) return;
+        if (data.mode === "fill" && typeof data.value === "string" && data.value && typeof data.label === "string") {
+          sent.current = true;
+          answerRef.current(questionRef.current, data.value, data.label, true);
+          return;
+        }
+        const choices = (data.options ?? []).flatMap((option) => (option.id && option.label ? [{ id: option.id, label: option.label }] : []));
+        if (data.mode === "pick" && choices.length > 1) {
+          setOptions(choices);
+          setPhase("choose");
+          return;
+        }
+        setPhase("fallback");
+      })
+      .catch(() => {
+        if (!stop) setPhase("fallback");
+      });
+    return () => {
+      stop = true;
+    };
+  }, [line, toolkitName, toolkitSlug]);
+  if (phase === "choose") {
+    return (
+      <div data-question-card className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
+        <Speech text={line} />
+        <div className="flex flex-wrap gap-2">
+          {options.map((option) => (
+            <button key={option.id} type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => onAnswer(question, option.id, option.label)}>
+              {option.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+  if (phase === "fallback") {
+    const variables = question.variables.length > 0 ? question.variables : plan ? planVariables(plan) : [];
+    return (
+      <div data-question-card className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
+        <Speech text={line} />
+        <QuestionControl question={question} variables={wantsPicker(question) ? [] : variables} disabled={disabled} plan={plan} onAnswer={onAnswer} />
+      </div>
+    );
+  }
+  return (
+    <div data-question-card className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
+      <Speech text="Looking up your account…" />
+    </div>
+  );
+}
+
 function AskBubble({ ask, plan, disabled, prompt, onAnswer }: { ask: FieldAsk; plan: Plan | null; disabled: boolean; prompt?: string; onAnswer: (value: string, display: string) => void }) {
   const question: UiQuestion = {
     type: "question",
@@ -853,7 +944,15 @@ function AskBubble({ ask, plan, disabled, prompt, onAnswer }: { ask: FieldAsk; p
   return (
     <div data-question-card className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
       <Speech text={prompt || ask.label} />
-      {ask.pick ? (
+      {ask.options && ask.options.length > 0 ? (
+        <div className="flex flex-wrap gap-2">
+          {ask.options.map((option) => (
+            <button key={option.id} type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => onAnswer(option.id, option.label)}>
+              {option.label}
+            </button>
+          ))}
+        </div>
+      ) : ask.pick ? (
         <PickAnswer question={question} toolkit={toolkit} variables={[]} suggestion="" disabled={disabled} onAnswer={(_question, value, display) => onAnswer(typeof value === "string" ? value : display, display)} />
       ) : (
         <TextAnswer initial="" variables={question.variables} suggestion="" disabled={disabled} onCommit={(value) => onAnswer(value, value)} onAccept={() => undefined} />

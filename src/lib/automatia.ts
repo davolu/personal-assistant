@@ -384,6 +384,7 @@ export type FieldAsk = {
   appName: string;
   appSlug: string;
   logo: string | null;
+  options?: { id: string; label: string }[];
 };
 
 export type ChatContext = {
@@ -774,24 +775,71 @@ export function runViews(plan: Plan): RunView[] {
 }
 
 export function assistantOpening(plan: Plan): string {
+  const steps = summaryStrip(plan)?.steps ?? [];
+  const trigger = steps.find((step) => step.kind === "trigger") ?? plan.steps.find((step) => step.kind === "trigger");
+  const actions = steps.filter((step) => step.kind !== "trigger");
+  const watch = watchLine(plan);
+  const work = narrateSteps(actions.length ? actions : plan.steps.filter((step) => step.kind !== "trigger").map((step) => ({ title: step.title, text: step.text, app: step.app ? { name: step.app.name } : null })));
+  if (watch && work) return `Got it. ${watch} Then I'll ${work}.`;
+  if (watch) return `Got it. ${watch}`;
+  if (work) return `Got it. I'll ${work}.`;
+  if (trigger) return "Got it. I'll set this up, then ask before anything runs.";
+  return "Got it. I'll set this up, then ask before anything runs.";
+}
+
+function watchLine(plan: Plan): string {
   const trigger = plan.ui.find((piece): piece is UiTrigger => piece.type === "trigger");
   const app = trigger?.app?.name?.trim();
   const raw = (trigger?.text || triggerLine(plan) || "").replace(/^when\s+/i, "").trim();
   let detail = raw.replace(/\s+arrives\b/i, "").replace(/[.?!]+$/, "").trim();
+  if (!app && !detail) return "";
   if (app) {
     const escaped = app.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     detail = detail.replace(new RegExp(`\\s+in\\s+${escaped}\\b`, "i"), "").replace(/\s+/g, " ").trim();
   }
-  if (app && detail) return `Got it. I'll watch your ${app} for ${detail.charAt(0).toLowerCase()}${detail.slice(1)}.`;
-  if (app) return `Got it. I'll watch your ${app}.`;
-  const action = summaryStrip(plan)?.steps.find((step) => step.kind !== "trigger");
-  const name = action?.app?.name?.trim();
-  const title = action?.title?.trim();
-  if (name && title) {
-    const action = /^send message$/i.test(title) ? "send a message" : `${title.charAt(0).toLowerCase()}${title.slice(1)}`;
-    return `Got it. I'll ${action} in ${name}.`;
+  if (app && detail) return `I'll watch your ${app} for ${detail.charAt(0).toLowerCase()}${detail.slice(1)}.`;
+  if (app) return `I'll watch your ${app}.`;
+  return "";
+}
+
+function narrateSteps(steps: { title?: string; text?: string; app?: { name?: string } | null }[]): string {
+  const parts: string[] = [];
+  for (let index = 0; index < steps.length; index += 1) {
+    const title = `${steps[index]?.title ?? ""} ${steps[index]?.text ?? ""}`.trim();
+    const app = steps[index]?.app?.name?.trim() || "an app";
+    if (isPostStep(title)) {
+      const apps = [app];
+      while (index + 1 < steps.length && isPostStep(`${steps[index + 1]?.title ?? ""} ${steps[index + 1]?.text ?? ""}`)) {
+        index += 1;
+        apps.push(steps[index]?.app?.name?.trim() || "an app");
+      }
+      parts.push(`post it to ${andList(apps)}`);
+      continue;
+    }
+    if (/\b(generat|creat|mak|render|produc)\w*/i.test(title)) {
+      const thing = /\bvideo\b/i.test(title) ? "the video" : /\bimage\b/i.test(title) ? "the image" : "it";
+      parts.push(`make ${thing} in ${app}`);
+      continue;
+    }
+    if (/\b(fetch|check|read|get|list|search)\b/i.test(title)) {
+      parts.push(`check ${app}`);
+      continue;
+    }
+    const verb = (steps[index]?.title?.trim() || "use it").replace(/^\w/, (letter) => letter.toLowerCase());
+    parts.push(`${verb} in ${app}`);
   }
-  return "Got it. I'll set this up, then ask before anything runs.";
+  return parts.join(", then ");
+}
+
+function isPostStep(title: string): boolean {
+  return /\b(upload|post|publish|share)\b/i.test(title);
+}
+
+function andList(apps: string[]): string {
+  const unique = [...new Set(apps.filter(Boolean))];
+  if (unique.length <= 1) return unique[0] || "that app";
+  if (unique.length === 2) return `${unique[0]} and ${unique[1]}`;
+  return `${unique.slice(0, -1).join(", ")} and ${unique[unique.length - 1]}`;
 }
 
 export function questionLine(question: UiQuestion): string {
@@ -864,6 +912,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
   const active = plan ? activeQuestion(plan) : null;
   const lastOpenId = [...log].reverse().find((entry) => entry.type === "question" && (entry.state ?? "open") !== "answered")?.id;
   const hasAssistant = log.some((entry) => entry.type === "assistant");
+  const waitingToConnect = Boolean(plan && connectFrameForRun(plan, context?.connections) && context?.stage !== "run" && context?.stage !== "done" && context?.stage !== "fix");
   let placed = false;
   for (const entry of log) {
     if (entry.type === "run") {
@@ -876,13 +925,18 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
     }
     if (entry.type === "user") {
       frames.push({ type: "user", text: entry.text, small: entry.small });
-      if (!placed && plan && !entry.small && plan.steps.length > 0 && !hasAssistant) {
+      if (!entry.small && waitingToConnect && plan) {
+        const gate = connectFrameForRun(plan, context?.connections);
+        if (gate) frames.push(gate);
+      }
+      if (!placed && plan && !entry.small && plan.steps.length > 0 && !hasAssistant && !waitingToConnect) {
         frames.push({ type: "assistant", text: assistantOpening(plan) });
         placed = true;
       }
       continue;
     }
     if (entry.type === "assistant") {
+      if (waitingToConnect) continue;
       frames.push({ type: "assistant", text: entry.text });
       placed = true;
       continue;
@@ -890,6 +944,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
     if (entry.type === "question") {
       const locked = entry.state === "answered" || entry.id !== lastOpenId;
       if (locked) continue;
+      if (waitingToConnect && plan) continue;
       const connect = plan ? connectFrameForQuestion(plan, entry.question, context?.connections) : null;
       if (connect) {
         frames.push(connect);
@@ -900,17 +955,18 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
     }
     frames.push(entry);
   }
-  if (plan && !placed && !hasAssistant) frames.push({ type: "assistant", text: plan.steps.length > 0 ? assistantOpening(plan) : blockedMessage(plan) });
+  if (plan && !placed && !hasAssistant && !waitingToConnect) frames.push({ type: "assistant", text: plan.steps.length > 0 ? assistantOpening(plan) : blockedMessage(plan) });
   const cancelled = plan?.status === "cancelled";
   const holdCard = context?.stage === "gaps" || context?.stage === "confirm" || context?.stage === "run" || context?.stage === "done" || context?.stage === "fix";
   const gate = plan && !active && !cancelled && !blocksSteps(plan) ? connectFrameForRun(plan, context?.connections) : null;
-  const showGate = Boolean(gate) && context?.stage !== "run" && context?.stage !== "done" && context?.stage !== "fix";
+  const alreadyConnectedPrompt = frames.some((frame) => frame.type === "connect");
+  const showGate = Boolean(gate) && !alreadyConnectedPrompt && context?.stage !== "run" && context?.stage !== "done" && context?.stage !== "fix";
   if (showGate && gate) frames.push(gate);
   else if (plan && !active && !cancelled && !blocksSteps(plan) && !holdCard) frames.push({ type: "action" });
   else if (plan && !active && !cancelled && !blocksSteps(plan) && (context?.stage === "confirm" || context?.approving) && !showGate) frames.push({ type: "approve" });
   frames.push(...runs);
   if (context?.fix) frames.push({ type: "fix", ask: context.fix });
-  else if (context?.gap && !showGate) frames.push({ type: "gap", ask: context.gap });
+  else if (context?.gap && !showGate && !waitingToConnect) frames.push({ type: "gap", ask: context.gap });
   if (context?.stage === "done") frames.push({ type: "followup" });
   if (loading && !context?.stepRunning) frames.push({ type: "typing" });
   return frames;

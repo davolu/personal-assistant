@@ -163,6 +163,59 @@ test("the opening sounds like a person and does not repeat the app", () => {
   assert.doesNotMatch(assistantOpening(plan), /\bplan\b/i);
 });
 
+test("the opening summarises every step and connect comes before questions", () => {
+  const plan = asPlan({
+    steps: [
+      { id: "s1", kind: "action", title: "Generate Seedance 2.5 Text Video", app: { name: "Higgsfield", slug: "higgsfield" }, depends_on: [], args: {}, missing: [] },
+      { id: "s2", kind: "action", title: "Upload video", app: { name: "TikTok", slug: "tiktok" }, depends_on: ["s1"], args: {}, missing: [] },
+      { id: "s3", kind: "action", title: "Upload video", app: { name: "YouTube", slug: "youtube" }, depends_on: ["s1"], args: {}, missing: [] },
+      { id: "s4", kind: "action", title: "Publish media", app: { name: "Instagram", slug: "instagram" }, depends_on: ["s1"], args: {}, missing: ["ig_user_id"] },
+    ],
+    ui: [
+      {
+        type: "summary",
+        text: "4 actions",
+        trigger_count: 0,
+        action_count: 4,
+        complete: false,
+        steps: [
+          { step_id: "s1", kind: "action", status: "complete", title: "Generate Seedance 2.5 Text Video", app: { name: "Higgsfield" } },
+          { step_id: "s2", kind: "action", status: "needs_input", title: "Upload video", app: { name: "TikTok" } },
+          { step_id: "s3", kind: "action", status: "needs_input", title: "Upload video", app: { name: "YouTube" } },
+          { step_id: "s4", kind: "action", status: "needs_input", title: "Publish media", app: { name: "Instagram" } },
+        ],
+      },
+      { type: "question", id: "s4.ig_user_id", step_id: "s4", field: "ig_user_id", kind: "text", label: "Which ig user?", app: "Instagram", active: true, options: [] },
+    ],
+  });
+  assert.ok(plan);
+  assert.equal(assistantOpening(plan), "Got it. I'll make the video in Higgsfield, then post it to TikTok, YouTube and Instagram.");
+  const question = activeQuestion(plan);
+  assert.ok(question);
+  const waiting = chatFrames([{ id: "u1", type: "user", text: "Generate AI viral videos" }, { id: "q1", type: "question", question }], plan, false, {
+    connections: [
+      { slug: "higgsfield", name: "Higgsfield", status: "needed" },
+      { slug: "tiktok", name: "TikTok", status: "needed" },
+      { slug: "youtube", name: "YouTube", status: "needed" },
+      { slug: "instagram", name: "Instagram", status: "needed" },
+    ],
+    stage: "ready",
+  });
+  assert.deepEqual(waiting.map((frame) => frame.type), ["user", "connect"]);
+  const gate = waiting.find((frame) => frame.type === "connect");
+  assert.equal(gate && gate.type === "connect" ? gate.name : "", "Higgsfield");
+  const ready = chatFrames([{ id: "u1", type: "user", text: "Generate AI viral videos" }, { id: "q1", type: "question", question }], plan, false, {
+    connections: [
+      { slug: "higgsfield", name: "Higgsfield", status: "connected" },
+      { slug: "tiktok", name: "TikTok", status: "connected" },
+      { slug: "youtube", name: "YouTube", status: "connected" },
+      { slug: "instagram", name: "Instagram", status: "connected" },
+    ],
+    stage: "ready",
+  });
+  assert.deepEqual(ready.map((frame) => frame.type), ["user", "assistant", "question"]);
+});
+
 test("the loading line stays calm and stretches on a cold start", () => {
   assert.match(planningLine(2, false), /Reading/);
   assert.match(planningLine(12, false), /Laying the steps/);
