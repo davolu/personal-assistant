@@ -263,10 +263,11 @@ export function upstreamCall(input: unknown): UpstreamCall | { error: string } {
   if (raw.action === "plan" || raw.action === "suggest") {
     const text = cleanText(raw.text, PLAN_TEXT_MAX);
     if (!text.ok) return { error: text.error };
-    return {
-      path: raw.action === "plan" ? "/plan" : "/suggest",
-      body: raw.action === "plan" ? { text: text.text, suggest_workflow: true, include_schema: false } : { text: text.text, include_schema: false },
-    };
+    if (raw.action === "suggest") return { path: "/suggest", body: { text: text.text, include_schema: false } };
+    const body: Record<string, unknown> = { text: text.text, suggest_workflow: true, include_schema: false };
+    const apps = cleanAppSlugs(raw.apps);
+    if (apps.length) body.apps = apps;
+    return { path: "/plan", body };
   }
   if (raw.action === "swap") return swapCall(raw);
   if (raw.action === "workflow") return workflowCall(raw);
@@ -531,6 +532,37 @@ export function insertToken(value: string, start: number, end: number, token: st
   const trail = after.length > 0 && !/^\s/.test(after) ? " " : "";
   const next = `${before}${lead}${token}${trail}${after}`;
   return { value: next, caret: before.length + lead.length + token.length + trail.length };
+}
+
+export type AppSuggestion = { name: string; slug: string; logo: string | null };
+
+export function cleanAppSlugs(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const slugs = value.flatMap((item) => {
+    if (typeof item !== "string") return [];
+    const slug = item.trim().toLowerCase();
+    return /^[a-z0-9_]{1,64}$/.test(slug) ? [slug] : [];
+  });
+  return [...new Set(slugs)].slice(0, 12);
+}
+
+export function matchApps(word: string, apps: AppSuggestion[], limit = 6): AppSuggestion[] {
+  const query = word.trim().toLowerCase();
+  if (query.length < 2) return [];
+  return apps
+    .flatMap((app) => {
+      const name = app.name.toLowerCase();
+      const words = name.split(/[^a-z0-9]+/).filter(Boolean);
+      const nameStart = name.startsWith(query);
+      const wordStart = words.some((part) => part.startsWith(query));
+      const slugStart = app.slug.toLowerCase().startsWith(query);
+      if (!nameStart && !wordStart && !slugStart) return [];
+      const rank = nameStart ? 0 : wordStart ? 1 : 2;
+      return [{ app, rank }];
+    })
+    .sort((a, b) => a.rank - b.rank || a.app.name.localeCompare(b.app.name))
+    .slice(0, limit)
+    .map((item) => item.app);
 }
 
 export function publicPlannerError(data: unknown, fallback: string): string {

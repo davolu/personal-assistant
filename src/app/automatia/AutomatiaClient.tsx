@@ -143,7 +143,7 @@ export function AutomatiaClient() {
     setLog((entries) => withPlan(entries, next));
   }
 
-  async function startPlan(raw: string) {
+  async function startPlan(raw: string, apps: string[] = []) {
     const next = raw.trim();
     if (!next || busy) return;
     const token = ++generation.current;
@@ -154,7 +154,9 @@ export function AutomatiaClient() {
     setLog([{ id: nextId("user"), type: "user", text: next }]);
     setPhase({ name: "loading", started: Date.now() });
     const action = prefersSuggest(next) ? "suggest" : "plan";
-    const result = await call({ action, text: next }, PLAN_WAIT_MS);
+    const payload: Record<string, unknown> = { action, text: next };
+    if (action === "plan" && apps.length) payload.apps = apps;
+    const result = await call(payload, PLAN_WAIT_MS);
     if (generation.current !== token) return;
     setWaitKind(null);
     if (!result.ok) {
@@ -178,13 +180,13 @@ export function AutomatiaClient() {
     await startPlan(text);
   }
 
-  async function sendChat(raw: string) {
+  async function sendChat(raw: string, apps: string[] = []) {
     const next = raw.trim();
     if (!next || busy) return;
     if (!plan?.session_id) {
       setDraft("");
       setText(next);
-      await startPlan(next);
+      await startPlan(next, apps);
       return;
     }
     if (next.length > 500) {
@@ -486,7 +488,7 @@ export function AutomatiaClient() {
         swap={{ stepId: swapFor, list: swapList, query: swapQuery, busy: swapBusy, error: swapError, onOpen: (id) => void openSwap(id), onQuery: setSwapQuery, onSearch: searchSwap, onChoose: (tool) => void chooseTool(tool) }}
         offerBusy={actionBusy}
         onDraft={setDraft}
-        onSend={(value) => void sendChat(value)}
+        onSend={(value, apps) => void sendChat(value, apps)}
         onAnswer={(question, value, display) => void submitAnswer(question, value, display)}
         onOptional={(stepId, field, value) => void submitOptional(stepId, field, value)}
         onRun={() => void testRun()}

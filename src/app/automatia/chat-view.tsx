@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { toolkitLogo } from "@/lib/toolkits";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { SUPPORTED_TOOLKITS, toolkitComposioSlug, toolkitLogo } from "@/lib/toolkits";
 import {
   actionCard,
   answerParts,
@@ -13,6 +13,7 @@ import {
   insertToken,
   isObjectQuestion,
   isOffer,
+  matchApps,
   optionalInitial,
   planVariables,
   plainSuggestion,
@@ -23,6 +24,7 @@ import {
   stepDetail,
   summaryStrip,
   triggerLine,
+  type AppSuggestion,
   type ChatLogEntry,
   type Plan,
   type RunView,
@@ -105,7 +107,7 @@ export function ChatView({
   swap: SwapProps;
   offerBusy: boolean;
   onDraft: (value: string) => void;
-  onSend: (text: string) => void;
+  onSend: (text: string, apps: string[]) => void;
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
   onOptional: (stepId: string, field: string, value: string | number | boolean) => void;
   onRun: () => void;
@@ -220,41 +222,7 @@ export function ChatView({
         <div ref={endRef} />
       </div>
 
-      <form
-        data-composer
-        data-automatia-composer
-        className="shrink-0 border-t border-line/70 bg-ground/92 px-1 pt-2 backdrop-blur-md md:border-0 md:bg-transparent md:px-0 md:pt-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!loading) onSend(draft);
-        }}
-      >
-        <div className="mx-auto flex w-full max-w-3xl items-end gap-2 rounded-[1.75rem] border border-line bg-panel py-1.5 pl-4 pr-1.5 shadow-[var(--shadow-card)] focus-within:border-ink/30">
-          <label className="sr-only" htmlFor="automatia-composer">
-            {session ? "Change the plan" : "Describe what should happen"}
-          </label>
-          <textarea
-            id="automatia-composer"
-            rows={1}
-            value={draft}
-            maxLength={session ? 500 : 4000}
-            disabled={loading}
-            placeholder={session ? "Change the plan, like “skip Trello” or “send it to #accounts instead”" : "Describe what should happen"}
-            enterKeyHint="send"
-            className="max-h-32 min-h-11 min-w-0 flex-1 resize-none bg-transparent py-2.5 text-base leading-6 outline-none placeholder:text-muted disabled:opacity-60"
-            onChange={(event) => onDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                if (!loading) onSend(draft);
-              }
-            }}
-          />
-          <button type="submit" className="composer-send grid size-11 shrink-0 place-items-center rounded-full text-white disabled:cursor-not-allowed" disabled={loading || !draft.trim()} aria-label="Send">
-            <ArrowUpIcon />
-          </button>
-        </div>
-      </form>
+      <PlanComposer draft={draft} plan={plan} loading={loading} session={session} onDraft={onDraft} onSend={onSend} />
 
       {detail && plan && (
         <StepSheet
@@ -267,6 +235,281 @@ export function ChatView({
         />
       )}
     </div>
+  );
+}
+
+const PLACEHOLDER = "Type a message…";
+
+function appCatalog(plan: Plan | null): AppSuggestion[] {
+  const logos = new Map<string, string>();
+  for (const piece of plan?.ui ?? []) {
+    if (piece.type !== "summary") continue;
+    for (const step of piece.steps) {
+      if (step.app?.slug && step.app.logo) logos.set(step.app.slug, step.app.logo);
+    }
+  }
+  return SUPPORTED_TOOLKITS.map((name) => {
+    const slug = toolkitComposioSlug(name);
+    return { name, slug, logo: logos.get(slug) ?? toolkitLogo(name, 64) };
+  });
+}
+
+function readComposer(root: HTMLElement): { text: string; apps: string[] } {
+  let text = "";
+  const apps: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      text += node.textContent ?? "";
+      return;
+    }
+    if (!(node instanceof HTMLElement)) {
+      node.childNodes.forEach(walk);
+      return;
+    }
+    if (node.dataset.appChip === "true") {
+      if (text && !/\s$/.test(text)) text += " ";
+      text += node.dataset.appName ?? "";
+      if (node.dataset.appSlug) apps.push(node.dataset.appSlug);
+      return;
+    }
+    if (node.tagName === "BR") {
+      text += "\n";
+      return;
+    }
+    node.childNodes.forEach(walk);
+  };
+  root.childNodes.forEach(walk);
+  return { text: text.replace(/\u00a0/g, " "), apps: [...new Set(apps)] };
+}
+
+function wordBeforeCaret(): string {
+  const selection = window.getSelection();
+  const node = selection?.anchorNode;
+  if (!selection || !node || node.nodeType !== Node.TEXT_NODE || !selection.isCollapsed) return "";
+  const before = (node.textContent ?? "").slice(0, selection.anchorOffset);
+  return before.match(/[A-Za-z0-9]+$/)?.[0] ?? "";
+}
+
+function placeCaret(node: Node, offset: number) {
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.setStart(node, offset);
+  range.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+function insertChip(root: HTMLElement, app: AppSuggestion, word: string) {
+  const selection = window.getSelection();
+  const node = selection?.anchorNode;
+  if (!selection || !node || node.nodeType !== Node.TEXT_NODE || !root.contains(node)) return;
+  const text = node as Text;
+  const offset = selection.anchorOffset;
+  const start = Math.max(0, offset - word.length);
+  const after = text.splitText(start);
+  after.textContent = (after.textContent ?? "").slice(word.length);
+  const chip = document.createElement("span");
+  chip.dataset.appChip = "true";
+  chip.dataset.appSlug = app.slug;
+  chip.dataset.appName = app.name;
+  chip.contentEditable = "false";
+  chip.className = "mx-0.5 inline-flex items-center gap-1 rounded-full bg-yellow py-0.5 pl-1 pr-2 align-middle text-sm font-semibold text-ink";
+  if (app.logo) {
+    const img = document.createElement("img");
+    img.src = app.logo;
+    img.alt = "";
+    img.width = 16;
+    img.height = 16;
+    img.className = "size-4 rounded-full bg-white object-contain";
+    chip.append(img);
+  }
+  chip.append(document.createTextNode(app.name));
+  const space = document.createTextNode(" ");
+  after.parentNode?.insertBefore(chip, after);
+  after.parentNode?.insertBefore(space, after);
+  placeCaret(space, 1);
+}
+
+function deleteChipBackward(root: HTMLElement): boolean {
+  const selection = window.getSelection();
+  const node = selection?.anchorNode;
+  if (!selection || !node || !selection.isCollapsed || !root.contains(node)) return false;
+  if (node.nodeType === Node.TEXT_NODE && selection.anchorOffset === 0) {
+    let previous = node.previousSibling;
+    while (previous && previous.nodeType === Node.TEXT_NODE && !(previous.textContent ?? "").length) previous = previous.previousSibling;
+    if (previous instanceof HTMLElement && previous.dataset.appChip === "true") {
+      previous.remove();
+      return true;
+    }
+  }
+  if (node instanceof HTMLElement && selection.anchorOffset > 0) {
+    const child = node.childNodes[selection.anchorOffset - 1];
+    if (child instanceof HTMLElement && child.dataset.appChip === "true") {
+      child.remove();
+      return true;
+    }
+  }
+  return false;
+}
+
+function PlanComposer({
+  draft,
+  plan,
+  loading,
+  session,
+  onDraft,
+  onSend,
+}: {
+  draft: string;
+  plan: Plan | null;
+  loading: boolean;
+  session: boolean;
+  onDraft: (value: string) => void;
+  onSend: (text: string, apps: string[]) => void;
+}) {
+  const editor = useRef<HTMLDivElement>(null);
+  const [empty, setEmpty] = useState(!draft.trim());
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const [query, setQuery] = useState("");
+  const catalog = appCatalog(plan);
+  const matches = open ? matchApps(query, catalog) : [];
+  const listId = useId();
+
+  useEffect(() => {
+    const root = editor.current;
+    if (!root) return;
+    if (readComposer(root).text === draft) return;
+    root.replaceChildren(document.createTextNode(draft));
+    setEmpty(!draft.trim());
+    setOpen(false);
+  }, [draft]);
+
+  function publish() {
+    const root = editor.current;
+    if (!root) return { text: "", apps: [] as string[] };
+    const next = readComposer(root);
+    onDraft(next.text);
+    setEmpty(!next.text.trim() && next.apps.length === 0);
+    const word = wordBeforeCaret();
+    setQuery(word);
+    setOpen(matchApps(word, catalog).length > 0);
+    setActive(0);
+    return next;
+  }
+
+  function pick(app: AppSuggestion) {
+    const root = editor.current;
+    if (!root) return;
+    insertChip(root, app, query);
+    setOpen(false);
+    setQuery("");
+    publish();
+    root.focus();
+  }
+
+  function send() {
+    const root = editor.current;
+    if (!root || loading) return;
+    const next = readComposer(root);
+    if (!next.text.trim()) return;
+    onSend(next.text, next.apps);
+  }
+
+  function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.nativeEvent.isComposing) return;
+    if (matches.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setActive((index) => (index + 1) % matches.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setActive((index) => (index - 1 + matches.length) % matches.length);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        pick(matches[Math.min(active, matches.length - 1)] ?? matches[0]);
+        return;
+      }
+    }
+    if (event.key === "Backspace" && editor.current && deleteChipBackward(editor.current)) {
+      event.preventDefault();
+      publish();
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      send();
+    }
+  }
+
+  return (
+    <form
+      data-composer
+      data-automatia-composer
+      className="relative z-30 shrink-0 overflow-visible border-t border-line/70 bg-ground/92 px-1 pt-2 backdrop-blur-md md:border-0 md:bg-transparent md:px-0 md:pt-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        send();
+      }}
+    >
+      {matches.length > 0 && (
+        <ul id={listId} role="listbox" aria-label="Matching apps" className="absolute bottom-full left-1 right-1 z-40 mb-2 max-h-[min(13rem,45dvh)] overflow-y-auto rounded-3xl bg-panel p-1.5 shadow-[var(--shadow-card)] ring-1 ring-line">
+          {matches.map((app, index) => (
+            <li key={app.slug} role="presentation">
+              <button
+                type="button"
+                role="option"
+                id={`${listId}-${index}`}
+                aria-selected={index === active}
+                className={`flex min-h-11 w-full items-center gap-2 rounded-2xl px-2 text-left text-sm font-semibold ${index === active ? "bg-yellow" : "hover:bg-ground"}`}
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => pick(app)}
+              >
+                {app.logo ? <img src={app.logo} alt="" width={20} height={20} className="size-5 rounded-md bg-white object-contain p-0.5" /> : <span className="size-5 rounded-md bg-ground" aria-hidden="true" />}
+                {app.name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="mx-auto flex w-full max-w-3xl items-end gap-2 rounded-[1.75rem] border border-line bg-panel py-1.5 pl-4 pr-1.5 shadow-[var(--shadow-card)] focus-within:border-ink/30">
+        <label className="sr-only" htmlFor="automatia-composer">
+          Message
+        </label>
+        <div
+          id="automatia-composer"
+          ref={editor}
+          role="combobox"
+          aria-expanded={matches.length > 0}
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-label="Message"
+          aria-activedescendant={matches.length > 0 ? `${listId}-${active}` : undefined}
+          contentEditable={loading ? "false" : "true"}
+          data-placeholder={PLACEHOLDER}
+          data-empty={empty ? "true" : "false"}
+          data-automatia-editor
+          suppressContentEditableWarning
+          onInput={publish}
+          onKeyDown={onKeyDown}
+          className="max-h-32 min-h-11 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words bg-transparent py-2.5 text-base leading-6 outline-none"
+        />
+        <button type="submit" className="composer-send grid size-11 shrink-0 place-items-center rounded-full text-white disabled:cursor-not-allowed" disabled={loading || empty} aria-label="Send">
+          <ArrowUpIcon />
+        </button>
+      </div>
+      <p className="sr-only">Session limit {session ? "500" : "4000"} characters.</p>
+    </form>
   );
 }
 
