@@ -601,14 +601,18 @@ export function AutomatiaClient() {
           setConnections(apps.map((app) => ({ ...app, status: "signedout" as const })));
           return;
         }
-        const data = (await response.json().catch(() => null)) as { apps?: { slug?: string; name?: string; status?: string }[] } | null;
+        const data = (await response.json().catch(() => null)) as { apps?: { slug?: string; name?: string; status?: string; fields?: { name?: string; label?: string }[]; alternatives?: { slug?: string; name?: string }[] }[] } | null;
         if (!data?.apps) return;
         setConnections((current) => {
-          const pending = new Map((current ?? []).filter((item) => item.status === "pending" || item.status === "unavailable").map((item) => [item.slug, item.status]));
           return data.apps!.flatMap((app) => {
             if (!app.slug || !app.name) return [];
-            const live = app.status === "connected" ? "connected" : pending.get(app.slug) ?? "needed";
-            return [{ slug: app.slug, name: app.name, status: live === "pending" && app.status === "connected" ? "connected" : live }];
+            const previous = (current ?? []).find((item) => item.slug === app.slug);
+            const fields = (app.fields ?? []).flatMap((field) => (field.name && field.label ? [{ name: field.name, label: field.label }] : []));
+            const alternatives = (app.alternatives ?? []).flatMap((item) => (item.slug && item.name ? [{ slug: item.slug, name: item.name }] : []));
+            let status: AppConnection["status"] = app.status === "connected" || app.status === "secret" || app.status === "unavailable" ? app.status : "needed";
+            if (status === "needed" && (previous?.status === "pending" || previous?.status === "secret")) status = previous.status;
+            if (app.status === "connected") status = "connected";
+            return [{ slug: app.slug, name: app.name, status, ...(fields.length ? { fields } : previous?.fields ? { fields: previous.fields } : {}), ...(alternatives.length ? { alternatives } : {}) }];
           });
         });
       }).catch(() => undefined);
@@ -627,28 +631,65 @@ export function AutomatiaClient() {
   }, [plan]);
 
   async function connectApp(app: PlanApp) {
+    const tab = window.open("about:blank", "_blank");
     setConnections((current) => mergeConnection(current, app, "pending"));
     const response = await fetch("/api/automatia/connect", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ action: "start", app: { slug: app.slug, name: app.name } }),
     });
-    const data = (await response.json().catch(() => null)) as { status?: string; url?: string } | null;
+    const data = (await response.json().catch(() => null)) as { status?: string; url?: string; fields?: { name?: string; label?: string }[]; alternatives?: { slug?: string; name?: string }[] } | null;
     if (response.status === 401) {
+      tab?.close();
       setConnections((current) => mergeConnection(current, app, "signedout"));
       return;
     }
+    if (data?.status === "secret") {
+      tab?.close();
+      const fields = (data.fields ?? []).flatMap((field) => (field.name && field.label ? [{ name: field.name, label: field.label }] : []));
+      setConnections((current) => mergeConnection(current, app, "secret", fields));
+      return;
+    }
     if (data?.status === "unavailable") {
-      setConnections((current) => mergeConnection(current, app, "unavailable"));
+      tab?.close();
+      const alternatives = (data.alternatives ?? []).flatMap((item) => (item.slug && item.name ? [{ slug: item.slug, name: item.name }] : []));
+      setConnections((current) => mergeConnection(current, app, "unavailable", [], alternatives));
+      return;
+    }
+    if (data?.status === "connected") {
+      tab?.close();
+      setConnections((current) => mergeConnection(current, app, "connected"));
       return;
     }
     if (data?.url && isComposioConnectUrl(data.url)) {
-      const popup = window.open(data.url, "_blank", "noopener,noreferrer");
-      if (!popup) window.location.assign(data.url);
+      if (tab) {
+        tab.location.href = data.url;
+        tab.opener = null;
+      } else {
+        window.location.assign(data.url);
+      }
       return;
     }
+    tab?.close();
     setConnections((current) => mergeConnection(current, app, "needed"));
     pushNote("error", "I couldn't open the connection. Try again.");
+  }
+
+  async function submitSecret(app: PlanApp, values: Record<string, string>) {
+    setConnections((current) => mergeConnection(current, app, "pending"));
+    const response = await fetch("/api/automatia/connect", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "secret", app: { slug: app.slug, name: app.name }, values }),
+    });
+    const data = (await response.json().catch(() => null)) as { status?: string; message?: string } | null;
+    if (data?.status === "connected") {
+      setConnections((current) => mergeConnection(current, app, "connected"));
+      pushNote("note", `${app.name} is connected.`);
+      return;
+    }
+    setConnections((current) => mergeConnection(current, app, "secret"));
+    pushNote("error", data?.message || "That key was rejected. Check it and try again.");
   }
 
   const connectedKey = (connections ?? [])
@@ -763,6 +804,7 @@ export function AutomatiaClient() {
       onAcceptOffer={() => void runWorkflow("accept")}
       onCancelOffer={() => void runWorkflow("cancel")}
       onConnect={(app) => void connectApp(app)}
+      onSecret={(app, values) => void submitSecret(app, values)}
       onGap={(value, display) => void answerGap(value, display)}
       onFix={(value, display) => void answerFix(value, display)}
       onAgain={() => {
@@ -774,9 +816,12 @@ export function AutomatiaClient() {
   );
 }
 
-function mergeConnection(current: AppConnection[] | null, app: PlanApp, status: AppConnection["status"]): AppConnection[] {
+function mergeConnection(current: AppConnection[] | null, app: PlanApp, status: AppConnection["status"], fields: { name: string; label: string }[] = [], alternatives: { slug: string; name: string }[] = []): AppConnection[] {
+  const previous = (current ?? []).find((item) => item.slug === app.slug);
   const next = (current ?? []).filter((item) => item.slug !== app.slug);
-  return [...next, { slug: app.slug, name: app.name, status }];
+  const keptFields = fields.length ? fields : previous?.fields ?? [];
+  const keptAlternatives = alternatives.length ? alternatives : previous?.alternatives ?? [];
+  return [...next, { slug: app.slug, name: app.name, status, ...(status !== "connected" && keptFields.length ? { fields: keptFields } : {}), ...(status === "unavailable" && keptAlternatives.length ? { alternatives: keptAlternatives } : {}) }];
 }
 
 function parseRunEvent(line: string): { type: "step"; step_id: string; status: "running" | "done" | "failed"; text: string; items: { title: string; subtitle: string }[]; link: string | null; field: string | null; data?: unknown } | { type: "done" } | null {
