@@ -1,4 +1,7 @@
-/** Shared types and checks for the Automatia planning preview. No network, no secrets. */
+/** Shared types and checks for the Automatia chat. No network, no secrets. */
+
+import { sameApp } from "@/lib/connect-url";
+import { isIdField } from "@/lib/automatia-live";
 
 export const PLAN_TEXT_MAX = 4000;
 export const ADD_TEXT_MAX = 500;
@@ -347,7 +350,7 @@ export function appName(step: Step): string {
 }
 
 export function planningLine(elapsed: number, waking: boolean): string {
-  if (waking || elapsed >= 20) return "Still working. The first plan after a pause can take a minute.";
+  if (waking || elapsed >= 20) return "Still working. The first reply after a pause can take a minute.";
   if (elapsed >= 8) return "Laying the steps out in order.";
   return "Reading what you asked for.";
 }
@@ -364,27 +367,43 @@ export function blockedMessage(plan: Plan): string {
 }
 
 export function planNote(plan: Plan): string | null {
-  if (plan.pending === "unavailable" && plan.steps.length > 0) return "Some of that needs an app that is not available. The steps below are the part that can be planned.";
+  if (plan.pending === "unavailable" && plan.steps.length > 0) return "Some of that needs an app that is not available. The steps below are the part I can set up.";
   if (plan.pending === "no_tool" && plan.steps.length > 0) return "Some parts had no matching action.";
   return null;
 }
 
+export type AppConnectionStatus = "connected" | "needed" | "unavailable" | "pending" | "signedout";
+
+export type AppConnection = { slug: string; name: string; status: AppConnectionStatus };
+
+export type ChatContext = {
+  connections?: AppConnection[];
+  approving?: boolean;
+  stepRunning?: boolean;
+};
+
+export type PlanApp = { slug: string; name: string; logo: string | null };
+
 export type ChatLogEntry =
   | { id: string; type: "user"; text: string; small?: boolean }
+  | { id: string; type: "assistant"; text: string }
   | { id: string; type: "question"; question: UiQuestion; state?: "open" | "answered" }
   | { id: string; type: "change"; text: string }
   | { id: string; type: "error"; text: string }
   | { id: string; type: "note"; text: string }
-  | { id: string; type: "run"; results: RunView[] };
+  | { id: string; type: "run"; results: RunView[] }
+  | { id: string; type: "progress"; stepId: string; text: string; status: "running" | "done" | "failed" };
 
 export type ChatFrame =
   | { type: "user"; text: string; small?: boolean }
-  | { type: "summary" }
-  | { type: "trigger" }
+  | { type: "assistant"; text: string }
+  | { type: "connect"; name: string; slug: string; logo?: string | null; status: AppConnectionStatus }
   | { type: "question"; key: string; question: UiQuestion; locked: boolean }
   | { type: "change"; text: string }
   | { type: "action" }
+  | { type: "approve" }
   | { type: "run"; results: RunView[] }
+  | { type: "progress"; text: string; status: "running" | "done" | "failed" }
   | { type: "error"; text: string }
   | { type: "note"; text: string }
   | { type: "typing" };
@@ -669,37 +688,163 @@ export function runViews(plan: Plan): RunView[] {
   });
 }
 
-export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: boolean): ChatFrame[] {
+export function assistantOpening(plan: Plan): string {
+  const trigger = plan.ui.find((piece): piece is UiTrigger => piece.type === "trigger");
+  const app = trigger?.app?.name?.trim();
+  const raw = (trigger?.text || triggerLine(plan) || "").replace(/^when\s+/i, "").trim();
+  let detail = raw.replace(/\s+arrives\b/i, "").replace(/[.?!]+$/, "").trim();
+  if (app) {
+    const escaped = app.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    detail = detail.replace(new RegExp(`\\s+in\\s+${escaped}\\b`, "i"), "").replace(/\s+/g, " ").trim();
+  }
+  if (app && detail) return `Got it. I'll watch your ${app} for ${detail.charAt(0).toLowerCase()}${detail.slice(1)}.`;
+  if (app) return `Got it. I'll watch your ${app}.`;
+  const action = summaryStrip(plan)?.steps.find((step) => step.kind !== "trigger");
+  const name = action?.app?.name?.trim();
+  const title = action?.title?.trim();
+  if (name && title) return `Got it. I'll ${title.charAt(0).toLowerCase()}${title.slice(1)} in ${name}.`;
+  return "Got it. I'll set this up, then ask before anything runs.";
+}
+
+export function questionLine(question: UiQuestion): string {
+  const label = question.label.trim();
+  if (!label) return "What should I use?";
+  const text = label.charAt(0).toUpperCase() + label.slice(1);
+  return /[?]$/.test(text) ? text : `${text.replace(/[.]$/, "")}?`;
+}
+
+export function connectLine(name: string): string {
+  return `Let's connect ${name} first.`;
+}
+
+export function unavailableLine(name: string): string {
+  return `${name} isn't available to connect yet.`;
+}
+
+export function signedOutLine(name: string): string {
+  return `Sign in to connect ${name}.`;
+}
+
+export function connectedLine(name: string): string {
+  return `${name} is connected.`;
+}
+
+export function triggerHonesty(): string {
+  return "Live triggers aren't on yet. I'll check once for the latest matching items.";
+}
+
+export function wantsPicker(question: UiQuestion): boolean {
+  if (question.kind === "choice" || question.kind === "boolean" || question.kind === "date" || question.kind === "number") return false;
+  if (isObjectQuestion(question) || question.options.length > 0) return false;
+  return isIdField(question.field, question.label, question.help, question.picker_note);
+}
+
+export function planApps(plan: Plan): PlanApp[] {
+  const apps: PlanApp[] = [];
+  const seen = new Set<string>();
+  const add = (slug?: string, name?: string, logo?: string | null) => {
+    const cleanName = name?.trim() || "";
+    const cleanSlug = (slug?.trim() || cleanName).toLowerCase();
+    if (!cleanSlug) return;
+    const key = cleanSlug.replace(/[^a-z0-9]/g, "");
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    apps.push({ slug: slug?.trim() || cleanSlug, name: cleanName || slug?.trim() || cleanSlug, logo: logo && logo.startsWith("https://") ? logo : null });
+  };
+  for (const piece of plan.ui) {
+    if (piece.type === "summary") for (const step of piece.steps) add(step.app?.slug, step.app?.name, step.app?.logo);
+    if (piece.type === "trigger") add(piece.app?.slug, piece.app?.name, piece.app?.logo);
+    if (piece.type === "question" && piece.app) add(undefined, piece.app, null);
+  }
+  for (const step of plan.steps) add(step.app?.slug, step.app?.name, null);
+  return apps;
+}
+
+export function questionToolkit(plan: Plan, question: UiQuestion): PlanApp | null {
+  const step = plan.steps.find((item) => item.id === question.step_id);
+  const summary = plan.ui.find((piece): piece is UiSummary => piece.type === "summary");
+  const fromUi = summary?.steps.find((item) => item.step_id === question.step_id);
+  const name = question.app?.trim() || fromUi?.app?.name?.trim() || step?.app?.name?.trim() || "";
+  const slug = fromUi?.app?.slug?.trim() || step?.app?.slug?.trim() || "";
+  if (!name && !slug) return null;
+  return { slug: slug || name, name: name || slug, logo: fromUi?.app?.logo && fromUi.app.logo.startsWith("https://") ? fromUi.app.logo : null };
+}
+
+export function connectionFor(connections: AppConnection[], app: PlanApp): AppConnection | null {
+  return connections.find((item) => sameApp(item.slug, app.slug) || sameApp(item.name, app.name) || sameApp(item.slug, app.name) || sameApp(item.name, app.slug)) ?? null;
+}
+
+export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: boolean, context?: ChatContext): ChatFrame[] {
   const frames: ChatFrame[] = [];
   const runs: ChatFrame[] = [];
   const active = plan ? activeQuestion(plan) : null;
   const lastOpenId = [...log].reverse().find((entry) => entry.type === "question" && (entry.state ?? "open") !== "answered")?.id;
+  const hasAssistant = log.some((entry) => entry.type === "assistant");
   let placed = false;
   for (const entry of log) {
     if (entry.type === "run") {
       runs.push({ type: "run", results: entry.results });
       continue;
     }
+    if (entry.type === "progress") {
+      frames.push({ type: "progress", text: entry.text, status: entry.status });
+      continue;
+    }
     if (entry.type === "user") {
       frames.push({ type: "user", text: entry.text, small: entry.small });
-      if (!placed && plan && !entry.small) {
-        frames.push({ type: "summary" }, { type: "trigger" });
+      if (!placed && plan && !entry.small && plan.steps.length > 0 && !hasAssistant) {
+        frames.push({ type: "assistant", text: assistantOpening(plan) });
         placed = true;
       }
       continue;
     }
+    if (entry.type === "assistant") {
+      frames.push({ type: "assistant", text: entry.text });
+      placed = true;
+      continue;
+    }
     if (entry.type === "question") {
-      frames.push({ type: "question", key: entry.id, question: entry.question, locked: entry.id !== lastOpenId });
+      const locked = entry.state === "answered" || entry.id !== lastOpenId;
+      if (locked) continue;
+      const connect = plan ? connectFrameForQuestion(plan, entry.question, context?.connections) : null;
+      if (connect) {
+        frames.push(connect);
+        continue;
+      }
+      frames.push({ type: "question", key: entry.id, question: entry.question, locked: false });
       continue;
     }
     frames.push(entry);
   }
-  if (plan && !placed && plan.steps.length > 0) frames.push({ type: "summary" }, { type: "trigger" });
+  if (plan && !placed && !hasAssistant) frames.push({ type: "assistant", text: plan.steps.length > 0 ? assistantOpening(plan) : blockedMessage(plan) });
   const cancelled = plan?.status === "cancelled";
-  if (plan && !active && !cancelled && !blocksSteps(plan)) frames.push({ type: "action" });
+  if (plan && !active && !cancelled && !blocksSteps(plan)) {
+    const gate = connectFrameForRun(plan, context?.connections);
+    if (gate) frames.push(gate);
+    else if (context?.approving) frames.push({ type: "approve" });
+    else frames.push({ type: "action" });
+  }
   frames.push(...runs);
-  if (loading) frames.push({ type: "typing" });
+  if (loading && !context?.stepRunning) frames.push({ type: "typing" });
   return frames;
+}
+
+function connectFrameForQuestion(plan: Plan, question: UiQuestion, connections?: AppConnection[]): Extract<ChatFrame, { type: "connect" }> | null {
+  if (!connections || !wantsPicker(question)) return null;
+  const app = questionToolkit(plan, question);
+  if (!app) return null;
+  const link = connectionFor(connections, app);
+  if (!link || link.status === "connected") return null;
+  return { type: "connect", name: app.name, slug: app.slug, logo: app.logo, status: link.status };
+}
+
+function connectFrameForRun(plan: Plan, connections?: AppConnection[]): Extract<ChatFrame, { type: "connect" }> | null {
+  if (!connections?.length) return null;
+  for (const app of planApps(plan)) {
+    const link = connectionFor(connections, app);
+    if (link && link.status !== "connected") return { type: "connect", name: app.name, slug: app.slug, logo: app.logo, status: link.status };
+  }
+  return null;
 }
 
 export function optionalInitial(field: UiOptionalField): string | boolean | null {
@@ -765,7 +910,7 @@ function swapCall(raw: Record<string, unknown>): UpstreamCall | { error: string 
   const sessionId = token(raw.session_id, 80);
   const text = raw.text === undefined || raw.text === null || raw.text === "" ? null : cleanText(raw.text, PLAN_TEXT_MAX);
   if (text && !text.ok) return { error: text.error };
-  if (!sessionId && !text?.text) return { error: "That preview expired. Plan it again." };
+  if (!sessionId && !text?.text) return { error: "That chat expired. Describe it again." };
   const body: Record<string, unknown> = { step, include_schema: false };
   if (sessionId) body.session_id = sessionId;
   if (text?.text) body.text = text.text;
@@ -779,7 +924,7 @@ function swapCall(raw: Record<string, unknown>): UpstreamCall | { error: string 
 
 function answerCall(raw: Record<string, unknown>, action: "answer" | "optional"): UpstreamCall | { error: string } {
   const sessionId = token(raw.session_id, 80);
-  if (!sessionId) return { error: "That preview expired. Plan it again." };
+  if (!sessionId) return { error: "That chat expired. Describe it again." };
   const stepId = token(raw.step_id, 40);
   if (!stepId) return { error: "Choose a step first." };
   const field = token(raw.field, 80);
@@ -791,7 +936,7 @@ function answerCall(raw: Record<string, unknown>, action: "answer" | "optional")
 
 function editCall(raw: Record<string, unknown>): UpstreamCall | { error: string } {
   const sessionId = token(raw.session_id, 80);
-  if (!sessionId) return { error: "That preview expired. Plan it again." };
+  if (!sessionId) return { error: "That chat expired. Describe it again." };
   const text = cleanText(raw.text, EDIT_TEXT_MAX);
   if (!text.ok) return { error: text.error.startsWith("Keep it under") ? "Keep the change under 500 characters." : "Say what to change." };
   return { path: "/edit", body: { session_id: sessionId, text: text.text, include_schema: false } };
@@ -799,8 +944,8 @@ function editCall(raw: Record<string, unknown>): UpstreamCall | { error: string 
 
 function runCall(raw: Record<string, unknown>): UpstreamCall | { error: string } {
   const sessionId = token(raw.session_id, 80);
-  if (!sessionId) return { error: "That preview expired. Plan it again." };
-  return { path: "/run", body: { session_id: sessionId } };
+  if (!sessionId) return { error: "That chat expired. Describe it again." };
+  return { error: "Nothing runs from here." };
 }
 
 function answerValue(value: unknown): { ok: true; value: string | number | boolean | Record<string, string | number | boolean> } | { ok: false; error: string } {
@@ -841,7 +986,7 @@ function looksLikeJson(value: string): boolean {
 
 function workflowCall(raw: Record<string, unknown>): UpstreamCall | { error: string } {
   const sessionId = token(raw.session_id, 80);
-  if (!sessionId) return { error: "That preview expired. Plan it again." };
+  if (!sessionId) return { error: "That chat expired. Describe it again." };
   const op = raw.workflow_action;
   if (!isWorkflowAction(op)) return { error: "Choose what to do with the suggestion." };
   const body: Record<string, unknown> = { session_id: sessionId, action: op, include_schema: false };

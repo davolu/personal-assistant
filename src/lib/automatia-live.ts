@@ -1,0 +1,439 @@
+/** Server-side Automatia execution helpers. No secrets and no network. */
+
+import { classifyEffect } from "@/assistant/policy";
+import { tokens } from "@/assistant/util";
+import type { Plan } from "@/lib/automatia";
+import { toolkitComposioSlug } from "@/lib/toolkits";
+
+export const AUTOMATIA_RUNS_PER_HOUR = 8;
+const ARG_BUDGET = 20_000;
+const MAX_STEPS = 12;
+
+const STOP = new Set(["id", "ids", "the", "a", "an", "which", "what", "your", "you", "should", "for", "to", "of", "in", "on", "my", "me", "please", "select", "choose", "pick", "enter", "type", "this", "that", "and", "with"]);
+const QUERY_ARGS = ["query", "q", "search", "search_query", "searchquery"];
+const NAME_KEYS = ["name", "title", "display_name", "displayname", "full_name", "fullname", "label", "subject"];
+const CONTENT_FIELD = /(message|body|subject|text|title|description|notes|note|query|prompt|content|markdown|comment|caption|summary|address)/i;
+const IDENTITY_FIELD = /(^|_)(id|ids|spreadsheet|sheet|channel|project|list|repo|repository|calendar|board|folder|database|workspace|page|notebook|base|table|mailbox|drive|pipeline|playlist|owner|parent|assignee)s?$/i;
+const READ_TOOL = /(^|_)(LIST|GET|SEARCH|FETCH|FIND|QUERY)(_|$)/;
+const TOKEN = /\{\{\s*(trigger|s\d+)\.([A-Za-z0-9_.]+)\s*\}\}|\{(trigger|s\d+)\.([A-Za-z0-9_.]+)\}/g;
+const EXACT = /^\{\{\s*(trigger|s\d+)\.([A-Za-z0-9_.]+)\s*\}\}$|^\{(trigger|s\d+)\.([A-Za-z0-9_.]+)\}$/;
+
+export type ListedTool = {
+  slug: string;
+  description: string;
+  required: string[];
+  queryArg: string | null;
+  outputHasIdentity: boolean;
+};
+
+export type LiveStep = {
+  id: string;
+  kind?: string;
+  tool: string | null;
+  title: string;
+  text: string;
+  appName: string;
+  appSlug: string;
+  writes: boolean;
+  risky: boolean;
+  requiresApproval: boolean;
+  args: Record<string, unknown>;
+};
+
+export type RunEvent =
+  | { type: "step"; step_id: string; status: "running" | "done" | "failed"; text: string }
+  | { type: "done" };
+
+export type ToolOutcome = { ok: true; data: unknown } | { ok: false; error: string };
+
+const runHits = new Map<string, number[]>();
+
+export function slugBag(names: string[]): string[] {
+  const out = new Set<string>();
+  for (const name of names) {
+    const trimmed = name.trim();
+    if (!trimmed) continue;
+    out.add(trimmed.toLowerCase());
+    out.add(toolkitComposioSlug(trimmed));
+  }
+  return [...out];
+}
+
+export function allowAnotherRun(recentStarts: number, max = AUTOMATIA_RUNS_PER_HOUR): { ok: true } | { ok: false; message: string } {
+  if (recentStarts >= max) return { ok: false, message: "Too many runs just now. Wait a little and try again." };
+  return { ok: true };
+}
+
+export function rememberedRuns(userId: string, now = Date.now(), windowMs = 60 * 60 * 1000): number {
+  return (runHits.get(userId) ?? []).filter((stamp) => now - stamp < windowMs).length;
+}
+
+export function rememberRun(userId: string, now = Date.now(), windowMs = 60 * 60 * 1000): number {
+  const kept = (runHits.get(userId) ?? []).filter((stamp) => now - stamp < windowMs);
+  kept.push(now);
+  runHits.set(userId, kept);
+  return kept.length;
+}
+
+export function isIdField(field: string, label = "", help?: string | null, pickerNote?: string | null): boolean {
+  if (pickerNote?.trim()) return true;
+  const name = field.trim();
+  if (!name || CONTENT_FIELD.test(name)) return false;
+  if (IDENTITY_FIELD.test(name)) return true;
+  const words = `${label} ${help ?? ""}`.trim();
+  if (!words || CONTENT_FIELD.test(label)) return false;
+  const squashed = words.replace(/[^A-Za-z0-9]+/g, "_");
+  return /\b(which|pick|choose|select)\b/i.test(words) && IDENTITY_FIELD.test(squashed);
+}
+
+export function schemaHasIdentity(schema: unknown): boolean {
+  const keys = new Set<string>();
+  collectKeys(schema, keys, 0);
+  const hasId = [...keys].some((key) => key === "id" || key === "gid" || key === "uuid" || key.endsWith("_id"));
+  const hasName = [...keys].some((key) => NAME_KEYS.includes(key));
+  return hasId && hasName;
+}
+
+export function normalizeListedTool(raw: unknown): ListedTool | null {
+  if (!isRecord(raw)) return null;
+  const fn = isRecord(raw.function) ? raw.function : null;
+  const slug = text(raw.slug) || text(raw.name) || (fn ? text(fn.name) : "");
+  if (!slug || !/^[A-Za-z0-9_]+$/.test(slug)) return null;
+  const description = text(raw.description) || (fn ? text(fn.description) : "") || "";
+  const input = raw.input_parameters ?? raw.inputParameters ?? fn?.parameters;
+  const output = raw.output_parameters ?? raw.outputParameters ?? raw.outputSchema;
+  const required = requiredNames(input);
+  return {
+    slug,
+    description,
+    required,
+    queryArg: queryArgName(input),
+    outputHasIdentity: schemaHasIdentity(output),
+  };
+}
+
+export function chooseListTool(tools: ListedTool[], hint: { field: string; label?: string; help?: string | null }): ListedTool | null {
+  const nouns = hintTokens(hint.field, hint.label ?? "", hint.help);
+  if (nouns.length === 0) return null;
+  const eligible = tools.filter((tool) => isListTool(tool.slug) && tool.required.every((name) => name === tool.queryArg));
+  const identified = eligible.filter((tool) => tool.outputHasIdentity);
+  const pool = identified.length > 0 ? identified : eligible;
+  let best: { tool: ListedTool; score: number } | null = null;
+  for (const tool of pool) {
+    const score = scoreTool(tool, nouns);
+    if (!best || score > best.score) best = { tool, score };
+  }
+  if (!best || best.score < 1) return null;
+  return best.tool;
+}
+
+export function extractOptions(data: unknown): { id: string; label: string }[] {
+  const found: { id: string; label: string }[] = [];
+  const seen = new Set<string>();
+  walk(data, 0);
+  return found.slice(0, 40);
+
+  function walk(node: unknown, depth: number) {
+    if (depth > 6 || found.length >= 40) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (!isRecord(node)) return;
+    const id = firstText(node, ["id", "gid", "uuid", ...Object.keys(node).filter((key) => key.toLowerCase().endsWith("_id"))]);
+    const label = firstText(node, NAME_KEYS);
+    if (id && label && id !== label && !seen.has(id)) {
+      seen.add(id);
+      found.push({ id, label });
+    }
+    for (const value of Object.values(node)) walk(value, depth + 1);
+  }
+}
+
+export function isSafeTool(tool: string): boolean {
+  return /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/.test(tool) && !tool.startsWith("COMPOSIO_");
+}
+
+export function needsExplicitApproval(step: { tool: string | null; writes?: boolean; risky?: boolean; requiresApproval?: boolean; kind?: string }): boolean {
+  if (!step.tool || !isSafeTool(step.tool)) return Boolean(step.tool);
+  if (classifyEffect(step.tool) === "read") return false;
+  if (step.kind === "trigger") return false;
+  return true;
+}
+
+export function parseLiveRun(input: unknown): { ok: true; steps: LiveStep[]; approvedIds: string[] } | { ok: false; error: string } {
+  if (!isRecord(input)) return { ok: false, error: "Send the request as JSON." };
+  if (input.approved !== true) return { ok: false, error: "Nothing runs until you approve it." };
+  if (!Array.isArray(input.steps) || input.steps.length === 0) return { ok: false, error: "There's nothing to run." };
+  if (input.steps.length > MAX_STEPS) return { ok: false, error: "That's too many steps to run at once." };
+  const approvedIds = Array.isArray(input.approved_ids) ? input.approved_ids.filter((item): item is string => typeof item === "string") : [];
+  const steps: LiveStep[] = [];
+  for (const raw of input.steps) {
+    const step = parseStep(raw);
+    if (!step) return { ok: false, error: "That step can't be run." };
+    if (step.tool && !isSafeTool(step.tool)) return { ok: false, error: "That step can't be run." };
+    if (needsExplicitApproval(step) && !approvedIds.includes(step.id)) return { ok: false, error: "Approve each step that sends, changes, or deletes something." };
+    steps.push(step);
+  }
+  return { ok: true, steps, approvedIds };
+}
+
+export function approvalRowsFromPlan(plan: Plan): { id: string; app: string; title: string; changes: boolean }[] {
+  return plan.steps.map((step) => ({
+    id: step.id,
+    app: step.app?.name?.trim() || "App",
+    title: step.title?.trim() || step.text?.trim() || "This step",
+    changes: needsExplicitApproval({
+      tool: step.tool ?? null,
+      writes: step.writes,
+      risky: step.risky,
+      requiresApproval: step.requires_approval,
+      kind: step.kind,
+    }),
+  }));
+}
+
+export function resolveBindings(value: unknown, outputs: Record<string, unknown>): unknown {
+  if (typeof value === "string") {
+    const exact = value.trim().match(EXACT);
+    if (exact) {
+      const found = lookupOutput(outputs, exact[1] || exact[3] || "", exact[2] || exact[4] || "");
+      return found === undefined ? value : found;
+    }
+    return value.replace(TOKEN, (match, leftStep: string | undefined, leftField: string | undefined, rightStep: string | undefined, rightField: string | undefined) => {
+      const found = lookupOutput(outputs, leftStep || rightStep || "", leftField || rightField || "");
+      if (typeof found === "string" || typeof found === "number" || typeof found === "boolean") return String(found);
+      return match;
+    });
+  }
+  if (Array.isArray(value)) return value.map((item) => resolveBindings(item, outputs));
+  if (isRecord(value)) {
+    const next: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+      next[key] = resolveBindings(item, outputs);
+    }
+    return next;
+  }
+  return value;
+}
+
+export function lookupOutput(outputs: Record<string, unknown>, step: string, path: string): unknown {
+  const root = outputs[step];
+  if (root === undefined || !path) return undefined;
+  const direct = dig(root, path);
+  if (direct !== undefined) return direct;
+  if (isRecord(root) && "data" in root) return dig(root.data, path);
+  return undefined;
+}
+
+export function runningLine(step: Pick<LiveStep, "kind" | "appName" | "tool">): string {
+  const app = step.appName || "that app";
+  if (step.kind === "trigger") return `Checking ${app} for the latest match…`;
+  if (step.tool && classifyEffect(step.tool) === "read") return `Reading from ${app}…`;
+  if (step.tool && classifyEffect(step.tool) === "external") return `Sending that with ${app}…`;
+  return `Working in ${app}…`;
+}
+
+export function doneLine(step: Pick<LiveStep, "kind" | "appName" | "tool" | "title">, data: unknown): string {
+  const app = step.appName || "that app";
+  const count = countOf(data);
+  const named = nameOf(data);
+  if (step.kind === "trigger") {
+    if (typeof count === "number") return `Found ${count} recent item${count === 1 ? "" : "s"}. Live triggers aren't on yet, so this was a one-time check.`;
+    return `Checked ${app} once. Live triggers aren't on yet.`;
+  }
+  if (step.tool && classifyEffect(step.tool) === "read") {
+    if (typeof count === "number") return `Found ${count} in ${app}.`;
+    return `Done reading from ${app}.`;
+  }
+  if (typeof count === "number" && count > 0 && /sheet|row/i.test(`${step.title} ${step.tool ?? ""}`)) {
+    return `Added ${count} row${count === 1 ? "" : "s"} to ${named || app}.`;
+  }
+  if (named) return `${named}.`;
+  return `Done in ${app}.`;
+}
+
+export function publicRunError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const text = raw.replace(/\s+/g, " ").trim();
+  if (!text) return "That step didn't go through. Nothing after it ran.";
+  if (/api[_-]?key|x-api-key|bearer |secret|\bsk-|composio_api|\btoken\b/i.test(text)) return "That step didn't go through. Nothing after it ran.";
+  if (/not connected|no_connection|connected account|initiate a connection/i.test(text)) return "Connect the app first, then try again.";
+  if (/timeout|timed out|aborted/i.test(text)) return "That took too long. Nothing after it ran.";
+  if (text.length > 160 || /[{}[\]]/.test(text)) return "That step didn't go through. Nothing after it ran.";
+  return text;
+}
+
+export async function runLiveSteps(steps: LiveStep[], execute: (tool: string, args: Record<string, unknown>) => Promise<ToolOutcome>, emit: (event: RunEvent) => void): Promise<void> {
+  const outputs: Record<string, unknown> = {};
+  for (const step of steps) {
+    if (step.kind === "trigger" && (!step.tool || classifyEffect(step.tool) !== "read")) {
+      const text = `Live triggers aren't on yet, so I didn't start a listener${step.appName ? ` for ${step.appName}` : ""}.`;
+      emit({ type: "step", step_id: step.id, status: "done", text });
+      continue;
+    }
+    if (!step.tool) {
+      emit({ type: "step", step_id: step.id, status: "failed", text: "That step has nothing to run. Nothing after it ran." });
+      return;
+    }
+    emit({ type: "step", step_id: step.id, status: "running", text: runningLine(step) });
+    const args = resolveBindings(step.args, outputs);
+    if (!isRecord(args)) {
+      emit({ type: "step", step_id: step.id, status: "failed", text: "That step didn't go through. Nothing after it ran." });
+      return;
+    }
+    const result = await execute(step.tool, args);
+    if (!result.ok) {
+      emit({ type: "step", step_id: step.id, status: "failed", text: publicRunError(result.error) });
+      return;
+    }
+    outputs[step.id] = result.data ?? {};
+    if (step.kind === "trigger") outputs.trigger = result.data ?? {};
+    emit({ type: "step", step_id: step.id, status: "done", text: doneLine(step, result.data) });
+  }
+  emit({ type: "done" });
+}
+
+function parseStep(raw: unknown): LiveStep | null {
+  if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id.trim() || raw.id.length > 40) return null;
+  const tool = raw.tool === null || raw.tool === undefined || raw.tool === "" ? null : text(raw.tool);
+  if (raw.tool && !tool) return null;
+  const app = isRecord(raw.app) ? raw.app : {};
+  const args = sanitizeArgs(raw.args);
+  if (!args) return null;
+  return {
+    id: raw.id.trim(),
+    kind: text(raw.kind) || undefined,
+    tool,
+    title: (text(raw.title) || "This step").slice(0, 160),
+    text: (text(raw.text) || "").slice(0, 400),
+    appName: (text(app.name) || "App").slice(0, 80),
+    appSlug: (text(app.slug) || "").slice(0, 64),
+    writes: raw.writes === true,
+    risky: raw.risky === true,
+    requiresApproval: raw.requires_approval === true,
+    args,
+  };
+}
+
+function sanitizeArgs(value: unknown): Record<string, unknown> | null {
+  if (value === undefined || value === null) return {};
+  if (!isRecord(value)) return null;
+  let size = 0;
+  try {
+    size = JSON.stringify(value).length;
+  } catch {
+    return null;
+  }
+  if (size > ARG_BUDGET) return null;
+  return value;
+}
+
+function isListTool(slug: string): boolean {
+  return classifyEffect(slug) === "read" && READ_TOOL.test(slug);
+}
+
+function overlaps(noun: string, hay: Set<string>): boolean {
+  if (hay.has(noun)) return true;
+  if (noun.length < 5) return false;
+  for (const token of hay) {
+    if (token.startsWith(noun) || (token.length >= 5 && noun.startsWith(token))) return true;
+  }
+  return false;
+}
+
+function scoreTool(tool: ListedTool, nouns: string[]): number {
+  const hay = new Set(tokens(`${tool.slug} ${tool.description}`));
+  const slug = tool.slug.toLowerCase();
+  let score = 0;
+  for (const noun of nouns) {
+    if (!overlaps(noun, hay)) continue;
+    score += slug.includes(noun) ? 3 : 1;
+  }
+  if (score > 0 && /_LIST_|_SEARCH_|_FIND_/.test(tool.slug)) score += 1;
+  return score;
+}
+
+function hintTokens(field: string, label: string, help?: string | null): string[] {
+  return [...new Set(tokens(`${field} ${label} ${help ?? ""}`).filter((token) => token.length > 2 && !STOP.has(token)))];
+}
+
+function requiredNames(input: unknown): string[] {
+  if (!isRecord(input) || !Array.isArray(input.required)) return [];
+  return input.required.filter((item): item is string => typeof item === "string").map((item) => item.toLowerCase());
+}
+
+function queryArgName(input: unknown): string | null {
+  if (!isRecord(input) || !isRecord(input.properties)) return null;
+  const names = Object.keys(input.properties).map((name) => name.toLowerCase());
+  return QUERY_ARGS.find((name) => names.includes(name)) ?? null;
+}
+
+function collectKeys(node: unknown, keys: Set<string>, depth: number) {
+  if (depth > 8 || !node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (typeof item === "string") keys.add(item.toLowerCase());
+      else collectKeys(item, keys, depth + 1);
+    }
+    return;
+  }
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    keys.add(key.toLowerCase());
+    collectKeys(value, keys, depth + 1);
+  }
+}
+
+function countOf(data: unknown): number | null {
+  if (Array.isArray(data)) return data.length;
+  if (!isRecord(data)) return null;
+  if (typeof data.count === "number" && Number.isFinite(data.count)) return data.count;
+  for (const value of Object.values(data)) {
+    if (Array.isArray(value)) return value.length;
+    if (!isRecord(value)) continue;
+    if (typeof value.count === "number" && Number.isFinite(value.count)) return value.count;
+    for (const inner of Object.values(value)) if (Array.isArray(inner)) return inner.length;
+  }
+  return null;
+}
+
+function nameOf(data: unknown): string {
+  if (!isRecord(data)) return "";
+  const direct = firstText(data, NAME_KEYS);
+  if (direct) return direct.length > 80 ? `${direct.slice(0, 77)}…` : direct;
+  for (const value of Object.values(data)) {
+    if (!isRecord(value)) continue;
+    const nested = firstText(value, NAME_KEYS);
+    if (nested) return nested.length > 80 ? `${nested.slice(0, 77)}…` : nested;
+  }
+  return "";
+}
+
+function firstText(record: Record<string, unknown>, keys: string[]): string {
+  const lowered = new Map(Object.entries(record).map(([key, value]) => [key.toLowerCase(), value]));
+  for (const key of keys) {
+    const value = lowered.get(key.toLowerCase());
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return "";
+}
+
+function dig(node: unknown, path: string): unknown {
+  let current = node;
+  for (const part of path.split(".")) {
+    if (Array.isArray(current)) current = current[0];
+    if (!isRecord(current) || !(part in current)) return undefined;
+    current = current[part];
+  }
+  return current;
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}

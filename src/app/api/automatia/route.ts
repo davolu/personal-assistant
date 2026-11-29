@@ -86,7 +86,7 @@ function passStatus(status: number): number {
 
 function fallbackError(status: number): string {
   if (status === 401) return "The planner needs an API key.";
-  if (status === 404) return "That preview expired. Plan it again.";
+  if (status === 404) return "That chat expired. Describe it again.";
   if (status === 409) return "That suggestion is no longer waiting.";
   if (status >= 500) return "The planner had a problem. Try again.";
   return "The planner could not build that. Try again.";
