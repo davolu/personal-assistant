@@ -31,6 +31,9 @@ import {
   needsExplicitApproval,
   normalizeListedTool,
   confirmedRowCount,
+  filterSince,
+  missingRequiredIds,
+  plainMissing,
   parseLiveRun,
   prepareStepArgs,
   presentItems,
@@ -153,6 +156,7 @@ test("a run checks once, passes data along, and stops on a friendly failure", as
   assert.equal(events.some((event) => event.status === "done" && event.text.startsWith("Done in Google")), false);
   assert.equal(publicRunError("bad api key sk-secret"), "That step didn't go through. Nothing after it ran.");
   assert.equal(publicRunError("Slack API error: channel_not_found"), "That step didn't go through. Nothing after it ran.");
+  assert.equal(publicRunError("Missing required parameter video_id", { app: "YouTube", tool: "YOUTUBE_LIST_COMMENTS", title: "List comments" }), "YouTube needs a video to read comments from.");
   assert.match(doneLine({ kind: "action", appName: "Google Sheets", tool: "GOOGLESHEETS_VALUES_UPDATE", title: "Add spreadsheet row" }, { updatedRows: 3, name: "Invoices" }), /Added 3 rows to Invoices/);
 });
 
@@ -292,6 +296,11 @@ test("a created sheet gets the request name, the new id, and a real row count", 
   assert.equal(resultLink({ webViewLink: "https://docs.google.com/spreadsheets/d/sheet_123456/edit" }), "https://docs.google.com/spreadsheets/d/sheet_123456/edit");
   assert.equal(needsRowFollowUp([{ tool: "APP_CREATE_SPREADSHEET", title: "Create spreadsheet" }], request), true);
   assert.equal(needsRowFollowUp([{ tool: "APP_CREATE_SPREADSHEET", title: "Create" }, { tool: "APP_VALUES_APPEND", title: "Add row" }], request), false);
+  assert.equal(resourceName("Check my YouTube comments today and add them to a Google Sheet", "spreadsheet"), "YouTube comments");
+  assert.deepEqual(missingRequiredIds({ video_id: "" }, ["video_id", "text"]), ["video_id"]);
+  const kept = filterSince({ items: [{ snippet: { publishedAt: "2026-11-29T10:00:00Z" }, text: "today" }, { snippet: { publishedAt: "2026-11-20T10:00:00Z" }, text: "old" }] }, new Date("2026-11-29T00:00:00Z")) as { items: { text: string }[] };
+  assert.deepEqual(kept.items.map((item) => item.text), ["today"]);
+  assert.equal(plainMissing("YouTube", "video_id", "LIST_COMMENTS", "List comments"), "YouTube needs a video to read comments from.");
   assert.equal(chooseAppendTool([
     { slug: "APP_BATCH_UPDATE", description: "Update", required: [], queryArg: null, outputHasIdentity: false },
     { slug: "APP_VALUES_APPEND", description: "Append rows", required: [], queryArg: null, outputHasIdentity: false },
