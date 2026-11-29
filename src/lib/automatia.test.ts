@@ -8,8 +8,12 @@ import {
   answerDisplay,
   cleanAppSlugs,
   insertToken,
+  appsSearchPath,
   matchApps,
+  orderedSubfields,
+  parseAppCatalog,
   publicPlannerError,
+  subfieldSeed,
   approvalLabel,
   asPlan,
   asSwapList,
@@ -166,6 +170,7 @@ test("automatia is an inner page and its copy does not name a model", () => {
   assert.match(chat, /Type a message…/);
   assert.doesNotMatch(chat, /skip Trello/);
   assert.doesNotMatch(chat, /action:\s*"save"/);
+  assert.match(route, /catalog/);
   assert.match(route, /AUTOMATIA_API_URL/);
   assert.match(route, /AUTOMATIA_API_KEY/);
   assert.match(route, /X-API-Key/);
@@ -179,6 +184,21 @@ test("typing an app name suggests that app and a plan can carry its slug", () =>
   ];
   assert.equal(matchApps("G", apps).length, 0);
   assert.equal(matchApps("Gma", apps)[0]?.name, "Gmail");
+  assert.equal(appsSearchPath(" Gma\n", 99), "/apps?q=Gma&limit=12");
+  assert.deepEqual(parseAppCatalog({ q: "Gma", items: [{ slug: "gmail", name: "Gmail", logo: "https://logos.composio.dev/api/gmail" }, { slug: "bad slug", name: "Nope" }] }), [{ slug: "gmail", name: "Gmail", logo: "https://logos.composio.dev/api/gmail" }]);
+  const task = asPlan({
+    steps: [{ id: "s3", depends_on: [], args: {}, missing: [] }],
+    ui: [{ type: "question", id: "s3.data", step_id: "s3", field: "data", kind: "object", label: "What are the task details?", active: true, subfields: [
+      { field: "notes", label: "Any description or notes?", kind: "text_with_variables", required: false, suggestion: "{trigger.body}" },
+      { field: "name", label: "What should the task be called?", kind: "text_with_variables", required: true, suggestion: "{trigger.subject}" },
+      { field: "due_on", label: "When is it due?", kind: "date", required: false, suggestion: null },
+    ] }],
+  });
+  const subs = task?.ui.find((piece) => piece.type === "question");
+  const grouped = orderedSubfields(subs && subs.type === "question" ? subs.subfields : []);
+  assert.deepEqual(grouped.required.map((field) => field.field), ["name"]);
+  assert.deepEqual(grouped.extra.map((field) => field.field), ["notes", "due_on"]);
+  assert.equal(subfieldSeed(grouped.required[0]), "{trigger.subject}");
   assert.equal(matchApps("she", apps)[0]?.slug, "googlesheets");
   assert.deepEqual(cleanAppSlugs(["gmail", "Gmail", "gmail", "not a slug"]), ["gmail"]);
   const planned = upstreamCall({ action: "plan", text: "When Gmail gets an invoice, save it.", apps: ["gmail", "googlesheets"] });

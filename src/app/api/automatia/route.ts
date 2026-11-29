@@ -1,12 +1,17 @@
 import { connection } from "next/server";
-import { publicPlannerError, upstreamCall } from "@/lib/automatia";
+import { appsSearchPath, publicPlannerError, upstreamCall } from "@/lib/automatia";
 
 export const maxDuration = 300;
 
 const UPSTREAM_TIMEOUT_MS = 150_000;
 
-export async function GET() {
+export async function GET(request: Request) {
   await connection();
+  const url = new URL(request.url);
+  if (url.searchParams.get("catalog") === "apps") {
+    const limit = Number(url.searchParams.get("limit") ?? "6");
+    return forward(appsSearchPath(url.searchParams.get("q") ?? "", limit));
+  }
   return forward("/health");
 }
 

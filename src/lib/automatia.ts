@@ -106,7 +106,10 @@ export type UiSubfield = {
   label: string;
   kind: string;
   required?: boolean;
+  help?: string | null;
   suggestion?: string | null;
+  options: UiOption[];
+  current?: unknown;
 };
 
 export type UiOptionalField = {
@@ -116,6 +119,7 @@ export type UiOptionalField = {
   help?: string | null;
   options: UiOption[];
   value: unknown;
+  subfields: UiSubfield[];
 };
 
 export type UiOptional = {
@@ -535,6 +539,33 @@ export function insertToken(value: string, start: number, end: number, token: st
 }
 
 export type AppSuggestion = { name: string; slug: string; logo: string | null };
+
+export function appsSearchPath(q: string, limit: number): string {
+  const query = q.replace(/[\u0000-\u001f]/g, "").trim().slice(0, 80);
+  const size = Number.isFinite(limit) ? Math.min(12, Math.max(1, Math.floor(limit))) : 6;
+  return `/apps?q=${encodeURIComponent(query)}&limit=${size}`;
+}
+
+export function parseAppCatalog(data: unknown): AppSuggestion[] | null {
+  if (!isRecord(data) || !Array.isArray(data.items)) return null;
+  return data.items.flatMap((item) => {
+    if (!isRecord(item) || typeof item.name !== "string" || typeof item.slug !== "string") return [];
+    const slug = item.slug.trim().toLowerCase();
+    if (!/^[a-z0-9_]{1,64}$/.test(slug) || !item.name.trim()) return [];
+    const logo = typeof item.logo === "string" && item.logo.startsWith("https://") ? item.logo : null;
+    return [{ name: item.name.trim(), slug, logo }];
+  });
+}
+
+export function subfieldSeed(field: UiSubfield): string {
+  const suggestion = typeof field.suggestion === "string" ? field.suggestion : "";
+  if (field.kind === "date") return suggestion.match(/\d{4}-\d{2}-\d{2}/)?.[0] ?? "";
+  return suggestion;
+}
+
+export function orderedSubfields(fields: UiSubfield[]): { required: UiSubfield[]; extra: UiSubfield[] } {
+  return { required: fields.filter((field) => field.required), extra: fields.filter((field) => !field.required) };
+}
 
 export function cleanAppSlugs(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -999,12 +1030,15 @@ function parseSubfields(value: unknown): UiSubfield[] {
   if (!Array.isArray(value)) return [];
   return value.filter(isRecord).flatMap((field) => {
     if (typeof field.field !== "string" || typeof field.label !== "string") return [];
-    return [{
+      return [{
       field: field.field,
       label: field.label,
       kind: typeof field.kind === "string" ? field.kind : "text",
       required: field.required === true,
+      help: typeof field.help === "string" ? field.help : null,
       suggestion: typeof field.suggestion === "string" ? field.suggestion : null,
+      options: parseOptions(field.options),
+      current: field.current,
     }];
   });
 }
@@ -1020,6 +1054,7 @@ function parseOptional(raw: Record<string, unknown>): UiOptional | null {
       help: typeof field.help === "string" ? field.help : null,
       options: parseOptions(field.options),
       value: field.value === undefined ? null : field.value,
+      subfields: parseSubfields(field.subfields),
     };
     return [item];
   });
