@@ -4,15 +4,23 @@ import { asPlan } from "./automatia";
 import {
   allowAnotherRun,
   approvalRowsFromPlan,
+  askedForListener,
   chooseListTool,
+  confirmLine,
+  contentChip,
   doneLine,
+  explainFailure,
   extractOptions,
+  fieldGaps,
   isIdField,
+  matchOption,
   needsExplicitApproval,
   normalizeListedTool,
   parseLiveRun,
+  presentItems,
   publicRunError,
   resolveBindings,
+  resultCopy,
   runLiveSteps,
   schemaHasIdentity,
   type ListedTool,
@@ -104,7 +112,7 @@ test("writes need an explicit yes and reads do not", () => {
 });
 
 test("a run checks once, passes data along, and stops on a friendly failure", async () => {
-  const events: { status?: string; text: string }[] = [];
+  const events: { status?: string; text: string; items?: { title: string }[] }[] = [];
   await runLiveSteps(
     [
       { id: "s1", kind: "trigger", tool: "GMAIL_FETCH_EMAILS", title: "Fetch emails", text: "", appName: "Gmail", appSlug: "gmail", writes: false, risky: false, requiresApproval: false, args: {} },
@@ -116,31 +124,65 @@ test("a run checks once, passes data along, and stops on a friendly failure", as
       return { ok: false, error: "Timed out waiting for the sheet." };
     },
     (event) => {
-      if (event.type === "step") events.push({ status: event.status, text: event.text });
+      if (event.type === "step") events.push({ status: event.status, text: event.text, items: event.items });
     },
   );
   assert.match(events[0]?.text ?? "", /Checking Gmail/);
-  assert.match(events[1]?.text ?? "", /Found 1 recent item/);
-  assert.match(events[1]?.text ?? "", /Live triggers aren't on yet/);
+  assert.match(events[1]?.text ?? "", /latest from Gmail/);
+  assert.equal(events[1]?.items?.length, 1);
   assert.match(events[2]?.text ?? "", /Working in Google Sheets/);
   assert.match(events[3]?.text ?? "", /took too long/);
   assert.equal(events.some((event) => event.status === "done" && event.text.startsWith("Done in Google")), false);
   assert.equal(publicRunError("bad api key sk-secret"), "That step didn't go through. Nothing after it ran.");
+  assert.equal(publicRunError("Slack API error: channel_not_found"), "That step didn't go through. Nothing after it ran.");
   assert.match(doneLine({ kind: "action", appName: "Google Sheets", tool: "GOOGLESHEETS_VALUES_UPDATE", title: "Add spreadsheet row" }, { count: 3, name: "Invoices" }), /Added 3 rows to Invoices/);
 });
 
 test("a trigger that is not a fetch does not pretend to listen", async () => {
-  const texts: string[] = [];
-  await runLiveSteps(
-    [{ id: "s1", kind: "trigger", tool: null, title: "When", text: "", appName: "Gmail", appSlug: "gmail", writes: false, risky: false, requiresApproval: false, args: {} }],
-    async () => {
-      throw new Error("should not execute");
-    },
-    (event) => {
-      if (event.type === "step") texts.push(event.text);
-    },
-  );
-  assert.match(texts[0] ?? "", /Live triggers aren't on yet/);
+  const quiet: string[] = [];
+  const once: string[] = [];
+  const step = { id: "s1", kind: "trigger", tool: null, title: "When", text: "", appName: "Gmail", appSlug: "gmail", writes: false, risky: false, requiresApproval: false, args: {} };
+  await runLiveSteps([step], async () => { throw new Error("should not execute"); }, (event) => { if (event.type === "step") quiet.push(event.text); });
+  await runLiveSteps([step], async () => { throw new Error("should not execute"); }, (event) => { if (event.type === "step") once.push(event.text); }, { listener: true });
+  assert.deepEqual(quiet, []);
+  assert.match(once[0] ?? "", /check once/);
+});
+
+test("gmail, slack, and sheets results stay plain", () => {
+  const mail = presentItems({
+    messages: [{ id: "m1", sender: "Ada <ada@example.com>", subject: "Invoice 12", snippet: "Please pay this", messageTimestamp: "2026-11-28T10:00:00Z" }],
+  });
+  assert.equal(mail[0]?.title, "Invoice 12");
+  assert.match(mail[0]?.subtitle ?? "", /Ada/);
+  assert.match(mail[0]?.subtitle ?? "", /28 Nov/);
+  assert.match(mail[0]?.subtitle ?? "", /Please pay/);
+  const posted = resultCopy({ appName: "Slack", title: "Send message", tool: "SLACK_SEND_MESSAGE", kind: "action" }, { permalink: "https://slack.example/archives/C1/p1" }, "#general");
+  assert.equal(posted.text, "Posted to #general.");
+  assert.equal(posted.link, "https://slack.example/archives/C1/p1");
+  const rows = resultCopy({ appName: "Google Sheets", title: "Add spreadsheet row", tool: "GOOGLESHEETS_VALUES_UPDATE", kind: "action" }, { updates: { updatedRows: 3 }, name: "Invoices" });
+  assert.match(rows.text, /Added 3 rows to Invoices/);
+  const missed = explainFailure("Slack API error: channel_not_found", { appName: "Slack", args: { channel: "general", text: "Hello" } });
+  assert.equal(missed.field, "channel");
+  assert.match(missed.text, /couldn't find that channel/);
+  assert.doesNotMatch(missed.text, /channel_not_found/);
+});
+
+test("a channel name is not an id, and a typed name can match one list item", () => {
+  assert.deepEqual(fieldGaps({ args: { text: "Hello" }, required: ["channel", "text"], missing: [] }).map((gap) => gap.field), ["channel"]);
+  assert.deepEqual(fieldGaps({ args: { channel: "general", text: "Hello" }, required: [] }).map((gap) => gap.field), ["channel"]);
+  assert.deepEqual(fieldGaps({ args: { channel: "C01234567", text: "Hello" }, required: ["channel"] }), []);
+  assert.equal(matchOption("#general", [{ id: "C01234567", label: "general" }, { id: "C999", label: "random" }])?.id, "C01234567");
+  assert.equal(matchOption("gen", [{ id: "C1", label: "general" }, { id: "C2", label: "genius" }]), null);
+  const blocked = parseLiveRun({ approved: true, approved_ids: ["s1"], steps: [{ id: "s1", tool: "SLACK_SEND_MESSAGE", app: { name: "Slack" }, args: { channel: "#general", text: "Hello" } }] });
+  assert.equal(blocked.ok, false);
+  assert.equal("field" in blocked && blocked.field, "channel");
+  assert.equal(confirmLine([{ appName: "Slack", title: "Send message", tool: "SLACK_SEND_MESSAGE", values: [{ field: "text", display: "Hello" }, { field: "channel", display: "#general" }] }]), 'I\'ll send "Hello" to #general in Slack. Go ahead?');
+  assert.equal(contentChip("Post hello to my Slack", "text"), "hello");
+  assert.equal(contentChip('Send "Invoice paid" now', "markdown_text"), "Invoice paid");
+  assert.equal(contentChip("Post hello", "channel"), "");
+  assert.equal(askedForListener("Check latest mail in Gmail"), false);
+  assert.equal(askedForListener("When a new email arrives, save it"), true);
+  assert.match(confirmLine([{ appName: "Gmail", title: "Fetch emails", tool: "GMAIL_FETCH_EMAILS", values: [] }], true), /check once/);
 });
 
 test("approval rows and the hourly cap stay explicit", () => {

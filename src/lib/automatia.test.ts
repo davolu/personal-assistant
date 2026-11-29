@@ -182,9 +182,10 @@ test("automatia is an inner page and its copy does not name a model", () => {
   assert.doesNotMatch(combined, /\b(claude|gpt-?[0-9]|gemini|llama|mistral|anthropic|openai|llm|gliner)\b/i);
   assert.doesNotMatch(combined, /preview only|Test run \(dry\)|Nothing runs|New plan|useState<"chat" \| "cards">/);
   assert.match(chat, /New chat/);
-  assert.match(chat, /Coming soon/);
-  assert.match(lib, /Live triggers aren't on yet/);
-  assert.match(chat, /triggerHonesty/);
+  assert.match(chat, /Approve & run/);
+  assert.match(chat, /Details/);
+  assert.doesNotMatch(chat, /Coming soon|Save automation|See the steps|this changes things/);
+  assert.doesNotMatch(lib, /Live triggers aren't on yet/);
   assert.match(runRoute, /getSession/);
   assert.match(runRoute, /COMPOSIO_API_KEY/);
   assert.match(chat, /More options/);

@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
 import { isComposioConnectUrl } from "@/lib/connect-url";
-import { assistantOpening, connectedLine, planApps, publicPlannerError, prefersSuggest, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
+import { askedForListener, askForField, confirmLine, fieldGaps, looksResolvedId, matchOption } from "@/lib/automatia-live";
+import { assistantOpening, connectedLine, planApps, publicPlannerError, prefersSuggest, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
 
 const EXAMPLE = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
@@ -35,6 +36,12 @@ export function AutomatiaClient() {
   const [swapError, setSwapError] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [fills, setFills] = useState<{ stepId: string; field: string; value: string; display: string }[]>([]);
+  const [stage, setStage] = useState<NonNullable<ChatContext["stage"]>>("ready");
+  const [gap, setGap] = useState<FieldAsk | null>(null);
+  const [fix, setFix] = useState<FieldAsk | null>(null);
+  const [confirmText, setConfirmText] = useState("");
+  const outputsRef = useRef<Record<string, unknown>>({});
   const [stepRunning, setStepRunning] = useState(false);
   const [connections, setConnections] = useState<AppConnection[] | null>(null);
   const [returnedApp, setReturnedApp] = useState("");
@@ -118,7 +125,12 @@ export function AutomatiaClient() {
 
   function adoptPlan(next: Plan, requestText: string, editing = false, notice = "") {
     setSwapFor(null);
-    setPhase({ name: "ready", plan: next, request: requestText, editing, notice });
+    setFills([]);
+    setGap(null);
+    setFix(null);
+    setStage(activeQuestion(next) ? "ready" : "gaps");
+    const remembered = { ...next, request: next.request || requestText };
+    setPhase({ name: "ready", plan: remembered, request: requestText, editing, notice });
     setLog((entries) => withPlan(entries, next));
   }
 
@@ -129,6 +141,11 @@ export function AutomatiaClient() {
     requestRef.current = next;
     setSwapFor(null);
     setSwapBusy(false);
+    setStage("ready");
+    setFills([]);
+    setGap(null);
+    setFix(null);
+    outputsRef.current = {};
     setWaitKind("plan");
     setLog([{ id: nextId("user"), type: "user", text: next }]);
     setPhase({ name: "loading", started: Date.now() });
@@ -255,10 +272,10 @@ export function AutomatiaClient() {
     adoptPlan(parsed, requestText);
   }
 
-  function upsertProgress(entries: ChatLogEntry[], stepId: string, status: "running" | "done" | "failed", text: string): ChatLogEntry[] {
+  function upsertProgress(entries: ChatLogEntry[], stepId: string, status: "running" | "done" | "failed", text: string, items?: { title: string; subtitle: string }[], link?: string | null): ChatLogEntry[] {
     const index = entries.findIndex((entry) => entry.type === "progress" && entry.stepId === stepId && entry.status === "running");
     const id = index >= 0 && entries[index]?.type === "progress" ? entries[index].id : nextId("progress");
-    const next: ChatLogEntry = { id, type: "progress", stepId, status, text };
+    const next: ChatLogEntry = { id, type: "progress", stepId, status, text, items, link };
     if (index < 0) return [...entries, next];
     const copy = [...entries];
     copy[index] = next;
@@ -270,10 +287,13 @@ export function AutomatiaClient() {
     setApproving(true);
   }
 
-  async function runApproved(approvedIds: string[]) {
+  async function runApproved(approvedIds: string[], startAt?: string, fillOverride?: { stepId: string; field: string; value: string; display: string }[]) {
     if (!plan || busy) return;
+    const usedFills = fillOverride ?? fills;
     const token = ++generation.current;
     setApproving(false);
+    setStage("run");
+    setFix(null);
     setActionBusy(true);
     setBusyStarted(Date.now());
     setWaitKind("run");
@@ -281,9 +301,12 @@ export function AutomatiaClient() {
     const response = await fetch("/api/automatia/run", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
+        body: JSON.stringify({
         approved: true,
         approved_ids: approvedIds,
+        listener: askedForListener(request),
+        start_at: startAt,
+        prior: startAt ? outputsRef.current : {},
         steps: plan.steps.map((step) => ({
           id: step.id,
           kind: step.kind,
@@ -291,10 +314,11 @@ export function AutomatiaClient() {
           title: step.title,
           text: step.text,
           app: step.app,
+          missing: step.missing,
           writes: step.writes === true,
           risky: step.risky === true,
           requires_approval: step.requires_approval === true,
-          args: Object.fromEntries(Object.entries(step.args).flatMap(([key, field]) => (field.value === undefined || field.value === "" ? [] : [[key, field.value]]))),
+          args: mergedArgs(step, usedFills),
         })),
       }),
     });
@@ -305,15 +329,24 @@ export function AutomatiaClient() {
       return;
     }
     if (!response.ok || !response.body) {
-      const data = (await response.json().catch(() => null)) as unknown;
+      const data = (await response.json().catch(() => null)) as { error?: unknown; field?: unknown; step_id?: unknown } | null;
       setActionBusy(false);
       setWaitKind(null);
+      if (data && typeof data.field === "string" && typeof data.step_id === "string") {
+        const step = plan.steps.find((item) => item.id === data.step_id);
+        setFix({ stepId: data.step_id, field: data.field, label: askForField(data.field, step?.app?.name || "that app"), pick: true, appName: step?.app?.name || "that app", appSlug: step?.app?.slug || "", logo: null });
+        setStage("fix");
+        return;
+      }
+      setStage("fix");
       pushNote("error", readableError(data, "That didn't run. Nothing was changed."));
       return;
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let failed = false;
+    let finished = false;
     const take = async () => {
       const chunk = await reader.read();
       return chunk;
@@ -326,9 +359,19 @@ export function AutomatiaClient() {
       for (const line of lines) {
         const event = parseRunEvent(line);
         if (!event) continue;
-        if (event.type === "done") continue;
+        if (event.type === "done") {
+          finished = true;
+          continue;
+        }
+        if (event.status === "failed") failed = true;
+        if (event.status === "done") outputsRef.current = { ...outputsRef.current, [event.step_id]: event.data ?? {} };
+        if (event.status === "failed" && event.field) {
+          const step = plan.steps.find((item) => item.id === event.step_id);
+          setFix({ stepId: event.step_id, field: event.field, label: event.text, pick: true, appName: step?.app?.name || "that app", appSlug: step?.app?.slug || "", logo: null });
+          setStage("fix");
+        }
         setStepRunning(event.status === "running");
-        setLog((entries) => upsertProgress(entries, event.step_id, event.status, event.text));
+        if (!(event.status === "failed" && event.field)) setLog((entries) => upsertProgress(entries, event.step_id, event.status, event.text, event.items, event.link));
       }
       if (chunk.done) break;
     }
@@ -336,6 +379,7 @@ export function AutomatiaClient() {
       setActionBusy(false);
       setWaitKind(null);
       setStepRunning(false);
+      if (finished && !failed) setStage("done");
     }
   }
 
@@ -357,6 +401,12 @@ export function AutomatiaClient() {
     setActionBusy(false);
     setApproving(false);
     setStepRunning(false);
+    setFills([]);
+    setGap(null);
+    setFix(null);
+    setStage("ready");
+    setConfirmText("");
+    outputsRef.current = {};
     setConnections(null);
     setWaitKind(null);
     setPhase({ name: "idle" });
@@ -598,9 +648,75 @@ export function AutomatiaClient() {
     pushNote("error", "I couldn't open the connection. Try again.");
   }
 
+  useEffect(() => {
+    if (!plan || activeQuestion(plan) || stage !== "gaps") return;
+    let stop = false;
+    const steps = plan.steps.map((step) => ({ id: step.id, tool: step.tool, app: step.app, missing: step.missing, args: mergedArgs(step, fills) }));
+    void fetch("/api/automatia/gaps", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ steps }) })
+      .then(async (response) => (response.ok ? response.json() : { gaps: localGaps(plan, fills) }))
+      .then((data: { gaps?: { step_id?: string; field?: string; pick?: boolean; label?: string }[] }) => {
+        if (stop) return;
+        const next = data.gaps?.[0];
+        if (next?.step_id && next.field) {
+          const step = plan.steps.find((item) => item.id === next.step_id);
+          setGap({
+            stepId: next.step_id,
+            field: next.field,
+            label: next.label || askForField(next.field, step?.app?.name || "that app"),
+            pick: next.pick !== false,
+            appName: step?.app?.name || "that app",
+            appSlug: step?.app?.slug || "",
+            logo: null,
+          });
+          return;
+        }
+        setGap(null);
+        setConfirmText(lineFor(plan, fills, request));
+        setStage("confirm");
+      })
+      .catch(() => {
+        if (stop) return;
+        setGap(null);
+        setConfirmText(lineFor(plan, fills, request));
+        setStage("confirm");
+      });
+    return () => {
+      stop = true;
+    };
+  }, [plan, fills, stage, request]);
+
+  async function answerGap(value: string, display: string) {
+    if (!gap) return;
+    const resolved = gap.pick ? await resolvePick(gap, value, display) : { value, display };
+    if (!resolved) {
+      pushNote("error", "Pick one from the list.");
+      return;
+    }
+    setLog((entries) => [...entries, { id: nextId("user"), type: "user", text: resolved.display, small: true }]);
+    setFills((current) => [...current.filter((item) => !(item.stepId === gap.stepId && item.field === gap.field)), { stepId: gap.stepId, field: gap.field, value: resolved.value, display: resolved.display }]);
+    setGap(null);
+    setStage("gaps");
+  }
+
+  async function answerFix(value: string, display: string) {
+    if (!fix || !plan) return;
+    const resolved = await resolvePick(fix, value, display);
+    if (!resolved) {
+      pushNote("error", "Pick one from the list.");
+      return;
+    }
+    const nextFills = [...fills.filter((item) => !(item.stepId === fix.stepId && item.field === fix.field)), { stepId: fix.stepId, field: fix.field, value: resolved.value, display: resolved.display }];
+    setFills(nextFills);
+    setLog((entries) => [...entries, { id: nextId("user"), type: "user", text: resolved.display, small: true }]);
+    const ids = plan.steps.filter((step) => step.writes || step.risky || step.requires_approval).map((step) => step.id);
+    const retryFrom = fix.stepId;
+    setFix(null);
+    await runApproved(ids, retryFrom, nextFills);
+  }
+
   const loadKind: LoadKind = phase.name === "loading" ? "plan" : waitKind ?? "update";
   const chatPlan = phase.name === "ready" ? phase.plan : null;
-  const context: ChatContext = { approving, stepRunning, connections: connections ?? undefined };
+  const context: ChatContext = { approving, stepRunning, connections: connections ?? undefined, stage, confirmText, gap, fix };
 
   return (
     <ChatView
@@ -628,6 +744,13 @@ export function AutomatiaClient() {
       onAcceptOffer={() => void runWorkflow("accept")}
       onCancelOffer={() => void runWorkflow("cancel")}
       onConnect={(app) => void connectApp(app)}
+      onGap={(value, display) => void answerGap(value, display)}
+      onFix={(value, display) => void answerFix(value, display)}
+      onAgain={() => {
+        if (!plan) return;
+        const ids = plan.steps.filter((step) => step.writes || step.risky || step.requires_approval).map((step) => step.id);
+        void runApproved(ids);
+      }}
     />
   );
 }
@@ -637,19 +760,70 @@ function mergeConnection(current: AppConnection[] | null, app: PlanApp, status: 
   return [...next, { slug: app.slug, name: app.name, status }];
 }
 
-function parseRunEvent(line: string): { type: "step"; step_id: string; status: "running" | "done" | "failed"; text: string } | { type: "done" } | null {
+function parseRunEvent(line: string): { type: "step"; step_id: string; status: "running" | "done" | "failed"; text: string; items: { title: string; subtitle: string }[]; link: string | null; field: string | null; data?: unknown } | { type: "done" } | null {
   const trimmed = line.trim();
   if (!trimmed) return null;
   try {
-    const parsed = JSON.parse(trimmed) as { type?: string; step_id?: string; status?: string; text?: string };
+    const parsed = JSON.parse(trimmed) as { type?: string; step_id?: string; status?: string; text?: string; items?: { title?: string; subtitle?: string }[]; link?: string | null; field?: string | null; data?: unknown };
     if (parsed.type === "done") return { type: "done" };
     if (parsed.type === "step" && parsed.step_id && (parsed.status === "running" || parsed.status === "done" || parsed.status === "failed") && typeof parsed.text === "string") {
-      return { type: "step", step_id: parsed.step_id, status: parsed.status, text: parsed.text };
+      const items = Array.isArray(parsed.items) ? parsed.items.flatMap((item) => (typeof item.title === "string" ? [{ title: item.title, subtitle: typeof item.subtitle === "string" ? item.subtitle : "" }] : [])) : [];
+      return { type: "step", step_id: parsed.step_id, status: parsed.status, text: parsed.text, items, link: typeof parsed.link === "string" ? parsed.link : null, field: typeof parsed.field === "string" ? parsed.field : null, data: parsed.data };
     }
   } catch {
     return null;
   }
   return null;
+}
+
+function localGaps(plan: Plan, fills: { stepId: string; field: string; value: string }[]): { step_id: string; field: string; pick: boolean; label: string }[] {
+  return plan.steps.flatMap((step) =>
+    fieldGaps({ args: mergedArgs(step, fills), missing: step.missing }).map((gap) => ({
+      step_id: step.id,
+      field: gap.field,
+      pick: gap.pick,
+      label: askForField(gap.field, step.app?.name || "that app"),
+    })),
+  );
+}
+
+function mergedArgs(step: { id: string; args: Record<string, { value: unknown }> }, fills: { stepId: string; field: string; value: string }[]): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  for (const [key, field] of Object.entries(step.args)) {
+    if (field.value === undefined || field.value === "") continue;
+    args[key] = field.value;
+  }
+  for (const fill of fills) if (fill.stepId === step.id) args[fill.field] = fill.value;
+  return args;
+}
+
+function lineFor(plan: Plan, fills: { stepId: string; field: string; value: string; display: string }[], request: string): string {
+  return confirmLine(
+    plan.steps.map((step) => ({
+      appName: step.app?.name?.trim() || "that app",
+      title: step.title?.trim() || "do this",
+      tool: step.tool,
+      values: Object.entries(mergedArgs(step, fills)).flatMap(([field, value]) => {
+        const fill = fills.find((item) => item.stepId === step.id && item.field === field);
+        const display = fill?.display || (typeof value === "string" ? value : "");
+        return display ? [{ field, display }] : [];
+      }),
+    })),
+    askedForListener(request),
+  );
+}
+
+async function resolvePick(ask: FieldAsk, value: string, display: string): Promise<{ value: string; display: string } | null> {
+  if (looksResolvedId(value)) return { value, display: display || value };
+  const response = await fetch("/api/automatia/options", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ toolkit: ask.appSlug, name: ask.appName, field: ask.field, label: ask.label, query: display.replace(/^#/, "") }),
+  });
+  const data = (await response.json().catch(() => null)) as { options?: { id?: string; label?: string }[] } | null;
+  const options = (data?.options ?? []).flatMap((option) => (option.id && option.label ? [{ id: option.id, label: option.label }] : []));
+  const hit = matchOption(display || value, options);
+  return hit ? { value: hit.id, display: hit.label } : null;
 }
 
 async function call(body: Record<string, unknown>, waitMs: number): Promise<CallResult> {
