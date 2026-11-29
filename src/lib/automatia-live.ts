@@ -250,6 +250,49 @@ export function coerceArg(field: string, value: unknown): unknown {
   return toRows(value);
 }
 
+export function titledQuery(request: string): string {
+  const titled = request.match(/\btitled\s+([A-Za-z0-9][A-Za-z0-9_-]{0,40})/i)?.[1]?.trim();
+  return titled ? `subject:${titled}` : "";
+}
+
+export function confirmedRowCount(data: unknown): number | null {
+  if (!isRecord(data)) return null;
+  const direct = numeric(data, ["updatedRows", "updated_rows"]);
+  if (direct !== null) return direct;
+  for (const value of Object.values(data)) {
+    if (!isRecord(value)) continue;
+    const nested = numeric(value, ["updatedRows", "updated_rows"]);
+    if (nested !== null) return nested;
+  }
+  return null;
+}
+
+/** Fill a search, a created id, a sheet range, and the rows before a step runs. */
+export function prepareStepArgs(step: Pick<LiveStep, "tool" | "title" | "text" | "args">, outputs: Record<string, unknown>, request = ""): Record<string, unknown> | null {
+  const resolved = resolveBindings(step.args, outputs);
+  if (!isRecord(resolved)) return null;
+  const args: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(resolved)) args[key] = coerceArg(key, value);
+  if (wantsSubjectQuery(request, step)) applySubjectQuery(args, request);
+  if (isCreate(step)) nameCreated(args, request);
+  const created = createdResource(outputs);
+  for (const key of Object.keys(args)) {
+    if (!/spreadsheet/i.test(key) || !isIdField(key)) continue;
+    if (usableId(args[key])) continue;
+    if (created.spreadsheetId) args[key] = created.spreadsheetId;
+  }
+  if (isRowWrite(step)) {
+    if (!usableId(args.spreadsheet_id) && !usableId(args.spreadsheetId) && created.spreadsheetId) args.spreadsheet_id = created.spreadsheetId;
+    const rangeKey = ["range", "range_name", "a1Notation", "a1_notation"].find((key) => key in args) ?? "range";
+    if (!text(args[rangeKey]).trim()) args[rangeKey] = `${created.sheetTitle || "Sheet1"}!A1`;
+    if (!isGrid(args.values)) {
+      const records = latestRecords(outputs);
+      if (records.length) args.values = coerceArg("values", records);
+    }
+  }
+  return args;
+}
+
 export function chooseCreateTool(tools: ListedTool[], field: string): ListedTool | null {
   const nouns = hintTokens(field, "", null);
   const eligible = tools.filter((tool) => /(^|_)CREATE(_|$)/.test(tool.slug.toUpperCase()) && classifyEffect(tool.slug) !== "read");
@@ -486,26 +529,37 @@ export function presentItems(data: unknown): ResultItem[] {
   return best.slice(0, 8).flatMap((record) => itemFrom(record));
 }
 
+const LINK_KEYS = ["spreadsheetUrl", "spreadsheet_url", "webViewLink", "web_view_link", "html_url", "htmlUrl", "permalink", "permalink_url", "html_link", "url", "link"];
+
 export function resultLink(data: unknown): string | null {
-  let found: string | null = null;
-  walk(data, 0);
-  return found;
-  function walk(node: unknown, depth: number) {
-    if (found || depth > 5) return;
-    if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1);
-      return;
+  const found = findLink(data, 0);
+  if (found) return found;
+  const spreadsheet = deepText(data, ["spreadsheetId", "spreadsheet_id"]);
+  if (spreadsheet) return `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheet)}/edit`;
+  const document = deepText(data, ["documentId", "document_id"]);
+  if (document) return `https://docs.google.com/document/d/${encodeURIComponent(document)}/edit`;
+  return null;
+}
+
+function findLink(node: unknown, depth: number): string | null {
+  if (depth > 5) return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findLink(item, depth + 1);
+      if (found) return found;
     }
-    if (!isRecord(node)) return;
-    for (const key of ["permalink", "permalink_url", "html_link", "url", "link"]) {
-      const value = node[key];
-      if (typeof value === "string" && /^https:\/\//.test(value)) {
-        found = value;
-        return;
-      }
-    }
-    for (const value of Object.values(node)) walk(value, depth + 1);
+    return null;
   }
+  if (!isRecord(node)) return null;
+  for (const key of LINK_KEYS) {
+    const value = node[key];
+    if (typeof value === "string" && /^https:\/\//.test(value)) return value;
+  }
+  for (const value of Object.values(node)) {
+    const found = findLink(value, depth + 1);
+    if (found) return found;
+  }
+  return null;
 }
 
 export function resultCopy(step: Pick<LiveStep, "appName" | "title" | "tool" | "kind">, data: unknown, target = ""): { text: string; items: ResultItem[]; link: string | null } {
@@ -518,10 +572,15 @@ export function resultCopy(step: Pick<LiveStep, "appName" | "title" | "tool" | "
     const count = countOf(data);
     return { text: typeof count === "number" ? `I found ${count} in ${app}.` : `Done checking ${app}.`, items, link };
   }
-  if (/sheet|row/i.test(`${step.title} ${step.tool ?? ""}`)) {
-    const count = countOf(data);
+  if (isRowWrite(step)) {
+    const count = confirmedRowCount(data);
+    const named = nameOf(data) || app;
+    if (count === null || count <= 0) return { text: `I couldn't confirm those rows were added to ${named}.`, items: [], link };
+    return { text: `Added ${count} row${count === 1 ? "" : "s"} to ${named}.`, items: [], link };
+  }
+  if (isCreate(step)) {
     const named = nameOf(data);
-    return { text: typeof count === "number" && count > 0 ? `Added ${count} row${count === 1 ? "" : "s"} to ${named || app}.` : `Updated ${named || app}.`, items: [], link };
+    return { text: named ? `Created ${named}.` : `Created it in ${app}.`, items: [], link };
   }
   if (link || target) return { text: `Posted${where || ""}${where ? "" : ` in ${app}`}.`, items: [], link };
   const named = nameOf(data);
@@ -651,7 +710,7 @@ export async function runLiveSteps(
   steps: LiveStep[],
   execute: (tool: string, args: Record<string, unknown>) => Promise<ToolOutcome>,
   emit: (event: RunEvent) => void,
-  options?: { listener?: boolean; startAt?: string | null; prior?: Record<string, unknown> },
+  options?: { listener?: boolean; startAt?: string | null; prior?: Record<string, unknown>; request?: string },
 ): Promise<void> {
   const outputs: Record<string, unknown> = { ...(options?.prior ?? {}) };
   let started = !options?.startAt;
@@ -669,12 +728,12 @@ export async function runLiveSteps(
       return;
     }
     emit({ type: "step", step_id: step.id, status: "running", text: runningLine(step), items: [], link: null, field: null });
-    const resolved = resolveBindings(step.args, outputs);
-    if (!isRecord(resolved)) {
+    const args = prepareStepArgs(step, outputs, options?.request ?? "");
+    if (!args) {
       emit({ type: "step", step_id: step.id, status: "failed", text: "That step didn't go through.", items: [], link: null, field: null });
       return;
     }
-    const args = Object.fromEntries(Object.entries(resolved).map(([key, value]) => [key, coerceArg(key, value)]));
+    logAutomatia("run", "step_args", { tool: step.tool, rows: gridRows(args.values), range: text(args.range).slice(0, 40), title: text(args.title || args.name).slice(0, 80), query: text(args.query || args.q).slice(0, 40) });
     const result = await execute(step.tool, args);
     if (!result.ok) {
       const explained = explainFailure(result.error, { appName: step.appName, args });
@@ -684,9 +743,98 @@ export async function runLiveSteps(
     outputs[step.id] = result.data ?? {};
     if (step.kind === "trigger") outputs.trigger = result.data ?? {};
     const shown = resultCopy(step, result.data);
+    logAutomatia("run", "step_result", { tool: step.tool, updated_rows: confirmedRowCount(result.data) ?? -1, titled: Boolean(nameOf(result.data)), linked: Boolean(shown.link) });
+    if (isRowWrite(step) && (confirmedRowCount(result.data) ?? 0) <= 0) {
+      emit({ type: "step", step_id: step.id, status: "failed", text: shown.text, items: [], link: shown.link, field: null });
+      return;
+    }
     emit({ type: "step", step_id: step.id, status: "done", text: shown.text, items: shown.items, link: shown.link, field: null, data: result.data ?? {} });
   }
   emit({ type: "done" });
+}
+
+function isCreate(step: { tool?: string | null }): boolean {
+  const tool = (step.tool ?? "").toUpperCase();
+  return /(^|_)CREATE(_|$)/.test(tool) && !/APPEND|UPDATE|VALUES|ADD_ROW/.test(tool);
+}
+
+function isRowWrite(step: { tool?: string | null; title?: string }): boolean {
+  if (isCreate(step)) return false;
+  return /sheet|row|append|values/i.test(`${step.tool ?? ""} ${step.title ?? ""}`);
+}
+
+function wantsSubjectQuery(request: string, step: { tool?: string | null; title?: string; text?: string }): boolean {
+  if (!/\btitled\b/i.test(request) || !/\b(e-?mails?|messages?|inbox)\b/i.test(request)) return false;
+  return /\b(e-?mails?|messages?|inbox|fetch|search|list)\b/i.test(`${step.tool ?? ""} ${step.title ?? ""} ${step.text ?? ""}`);
+}
+
+function applySubjectQuery(args: Record<string, unknown>, request: string) {
+  const query = titledQuery(request);
+  if (!query) return;
+  const key = ["query", "q", "search", "search_query"].find((name) => name in args) ?? "query";
+  if (!/subject:/i.test(text(args[key]))) args[key] = query;
+  const limitKey = ["max_results", "maxResults", "limit", "page_size", "pageSize"].find((name) => name in args);
+  if (!limitKey) args.max_results = 25;
+  else if (typeof args[limitKey] === "number" && (args[limitKey] as number) < 25) args[limitKey] = 25;
+}
+
+function nameCreated(args: Record<string, unknown>, request: string) {
+  const name = resourceName(request, "spreadsheet");
+  const blank = (value: unknown) => !text(value).trim() || /untitled/i.test(text(value));
+  if ("title" in args) {
+    if (blank(args.title)) args.title = name;
+  } else if ("name" in args) {
+    if (blank(args.name)) args.name = name;
+  } else args.title = name;
+  if (isRecord(args.properties) && blank(args.properties.title)) args.properties = { ...args.properties, title: name };
+}
+
+function createdResource(outputs: Record<string, unknown>): { spreadsheetId: string; sheetTitle: string } {
+  let spreadsheetId = "";
+  let sheetTitle = "";
+  for (const value of Object.values(outputs)) {
+    const id = deepText(value, ["spreadsheetId", "spreadsheet_id"]);
+    if (id) spreadsheetId = id;
+    const sheet = firstSheetTitle(value);
+    if (sheet) sheetTitle = sheet;
+  }
+  return { spreadsheetId, sheetTitle };
+}
+
+function firstSheetTitle(data: unknown): string {
+  if (!isRecord(data)) return "";
+  const sheets = data.sheets;
+  if (!Array.isArray(sheets) || !isRecord(sheets[0])) return "";
+  const props = isRecord(sheets[0].properties) ? sheets[0].properties : sheets[0];
+  return firstText(props, ["title", "name"]);
+}
+
+function deepText(node: unknown, keys: string[], depth = 0): string {
+  if (depth > 5 || !isRecord(node)) return "";
+  const found = firstText(node, keys);
+  if (found) return found;
+  for (const value of Object.values(node)) {
+    const nested = deepText(value, keys, depth + 1);
+    if (nested) return nested;
+  }
+  return "";
+}
+
+function usableId(value: unknown): boolean {
+  return typeof value === "string" && looksResolvedId(value) && !/\{\{/.test(value);
+}
+
+function isGrid(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0 && value.every((row) => Array.isArray(row));
+}
+
+function gridRows(value: unknown): number {
+  return Array.isArray(value) ? value.length : 0;
+}
+
+function latestRecords(outputs: Record<string, unknown>): Record<string, unknown>[] {
+  const groups = Object.values(outputs).flatMap((value) => collectRecords(value)).filter((records) => scoreRecords(records) > 0);
+  return groups.sort((a, b) => scoreRecords(b) - scoreRecords(a))[0] ?? [];
 }
 
 function isSatisfied(field: string, value: unknown): boolean {

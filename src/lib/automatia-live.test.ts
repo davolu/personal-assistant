@@ -28,12 +28,15 @@ import {
   namedLogin,
   needsExplicitApproval,
   normalizeListedTool,
+  confirmedRowCount,
   parseLiveRun,
+  prepareStepArgs,
   presentItems,
   resourceName,
   publicRunError,
   resolveBindings,
   resultCopy,
+  resultLink,
   runLiveSteps,
   schemaHasIdentity,
   type ListedTool,
@@ -148,7 +151,7 @@ test("a run checks once, passes data along, and stops on a friendly failure", as
   assert.equal(events.some((event) => event.status === "done" && event.text.startsWith("Done in Google")), false);
   assert.equal(publicRunError("bad api key sk-secret"), "That step didn't go through. Nothing after it ran.");
   assert.equal(publicRunError("Slack API error: channel_not_found"), "That step didn't go through. Nothing after it ran.");
-  assert.match(doneLine({ kind: "action", appName: "Google Sheets", tool: "GOOGLESHEETS_VALUES_UPDATE", title: "Add spreadsheet row" }, { count: 3, name: "Invoices" }), /Added 3 rows to Invoices/);
+  assert.match(doneLine({ kind: "action", appName: "Google Sheets", tool: "GOOGLESHEETS_VALUES_UPDATE", title: "Add spreadsheet row" }, { updatedRows: 3, name: "Invoices" }), /Added 3 rows to Invoices/);
 });
 
 test("a trigger that is not a fetch does not pretend to listen", async () => {
@@ -254,6 +257,42 @@ test("resource fields stay pickers, enums pick themselves, and rows stay lists",
     "spreadsheet_id",
   );
   assert.equal(created?.slug, "APP_CREATE_SPREADSHEET");
+});
+
+test("a created sheet gets the request name, the new id, and a real row count", () => {
+  const request = "Check my Gmail for emails titled FNOL and add them to a Google Sheet";
+  const mail = {
+    tool: "APP_FETCH_EMAILS",
+    title: "Fetch emails",
+    text: "emails titled FNOL",
+    args: { query: "" },
+  };
+  const searched = prepareStepArgs(mail, {}, request);
+  assert.equal(searched?.query, "subject:FNOL");
+  assert.equal(searched?.max_results, 25);
+  const created = prepareStepArgs({ tool: "APP_CREATE_SPREADSHEET", title: "Create spreadsheet", text: "", args: { title: "" } }, {}, request);
+  assert.equal(created?.title, "FNOL emails");
+  const prior = { s2: { spreadsheetId: "sheet_123456", sheets: [{ properties: { title: "Tab A" } }], spreadsheetUrl: "https://docs.google.com/spreadsheets/d/sheet_123456/edit" } };
+  const messages = [{ from: "Railway", subject: "Build failed for fnol-desk", date: "2026-11-26", snippet: "The build failed" }];
+  const append = prepareStepArgs(
+    { tool: "APP_VALUES_APPEND", title: "Add spreadsheet row", text: "", args: { spreadsheet_id: "", values: "{{s1.messages}}" } },
+    { s1: { messages }, ...prior },
+    request,
+  );
+  assert.equal(append?.spreadsheet_id, "sheet_123456");
+  assert.equal(append?.range, "Tab A!A1");
+  assert.deepEqual(append?.values, [
+    ["From", "Subject", "Date", "Snippet"],
+    ["Railway", "Build failed for fnol-desk", "2026-11-26", "The build failed"],
+  ]);
+  const createdCopy = resultCopy({ appName: "Sheets", title: "Create spreadsheet", tool: "APP_CREATE_SPREADSHEET", kind: "action" }, { properties: { title: "Untitled spreadsheet" }, sheets: [{}] });
+  assert.doesNotMatch(createdCopy.text, /Added/);
+  assert.match(createdCopy.text, /Created/);
+  const unconfirmed = resultCopy({ appName: "Sheets", title: "Add spreadsheet row", tool: "APP_VALUES_APPEND", kind: "action" }, { spreadsheetId: "sheet_123456" });
+  assert.match(unconfirmed.text, /couldn't confirm/);
+  assert.equal(confirmedRowCount({ updates: { updatedRows: 2 } }), 2);
+  assert.equal(resultLink({ spreadsheetId: "sheet_123456" }), "https://docs.google.com/spreadsheets/d/sheet_123456/edit");
+  assert.equal(resultLink({ webViewLink: "https://docs.google.com/spreadsheets/d/sheet_123456/edit" }), "https://docs.google.com/spreadsheets/d/sheet_123456/edit");
 });
 
 test("result cards use messages, not header names", () => {

@@ -31,6 +31,7 @@ export async function POST(request: Request) {
     async start(controller) {
       const emit = (event: RunEvent) => controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
       try {
+        const requestText = body && typeof body === "object" && typeof (body as { request?: unknown }).request === "string" ? (body as { request: string }).request.slice(0, 400) : "";
         await runLiveSteps(parsed.steps, async (tool, args) => {
           try {
             const outcome = await provider.call(userId, tool, args);
@@ -42,7 +43,7 @@ export async function POST(request: Request) {
           } catch (error) {
             return { ok: false, error: publicRunError(error) };
           }
-        }, emit, { listener, startAt: parsed.startAt, prior });
+        }, emit, { listener, startAt: parsed.startAt, prior, request: requestText });
       } catch {
         emit({ type: "step", step_id: "run", status: "failed", text: "That step didn't go through.", items: [], link: null, field: null });
       } finally {
