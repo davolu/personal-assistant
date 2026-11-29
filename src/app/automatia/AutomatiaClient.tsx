@@ -242,7 +242,7 @@ export function AutomatiaClient() {
     finishMutation(result, plan, requestText, "Could not save that answer. Try again.", question);
   }
 
-  async function submitOptional(stepId: string, field: string, value: string | number | boolean) {
+  async function submitOptional(stepId: string, field: string, value: string | number | boolean | Record<string, string | number | boolean>) {
     if (!plan?.session_id || busy) return;
     const token = ++generation.current;
     const requestText = request;

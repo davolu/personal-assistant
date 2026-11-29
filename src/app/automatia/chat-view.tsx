@@ -14,6 +14,9 @@ import {
   isObjectQuestion,
   isOffer,
   matchApps,
+  orderedSubfields,
+  parseAppCatalog,
+  subfieldSeed,
   optionalInitial,
   planVariables,
   plainSuggestion,
@@ -109,7 +112,7 @@ export function ChatView({
   onDraft: (value: string) => void;
   onSend: (text: string, apps: string[]) => void;
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
-  onOptional: (stepId: string, field: string, value: string | number | boolean) => void;
+  onOptional: (stepId: string, field: string, value: string | number | boolean | Record<string, string | number | boolean>) => void;
   onRun: () => void;
   onCancel: () => void;
   onReset: () => void;
@@ -373,9 +376,44 @@ function PlanComposer({
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [query, setQuery] = useState("");
+  const [remote, setRemote] = useState<AppSuggestion[] | null>(null);
+  const [remoteFor, setRemoteFor] = useState("");
   const catalog = appCatalog(plan);
-  const matches = open ? matchApps(query, catalog) : [];
+  const typed = query.trim();
+  const local = matchApps(typed, catalog);
+  const usingRemote = remoteFor === typed && remote !== null;
+  const matches = !open || typed.length < 2 ? [] : usingRemote ? remote : local;
   const listId = useId();
+
+  useEffect(() => {
+    if (typed.length < 2) return;
+    const controller = new AbortController();
+    let stale = false;
+    const timer = window.setTimeout(() => {
+      void fetch(`/api/automatia?catalog=apps&q=${encodeURIComponent(typed)}&limit=6`, { signal: controller.signal })
+        .then(async (response) => {
+          if (!response.ok) throw new Error("apps");
+          return response.json() as Promise<unknown>;
+        })
+        .then((data) => {
+          if (stale) return;
+          const items = parseAppCatalog(data);
+          if (!items) throw new Error("apps");
+          setRemote(items);
+          setRemoteFor(typed);
+        })
+        .catch((error: unknown) => {
+          if (stale || (error instanceof DOMException && error.name === "AbortError")) return;
+          setRemote(null);
+          setRemoteFor(typed);
+        });
+    }, 150);
+    return () => {
+      stale = true;
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [typed]);
 
   useEffect(() => {
     const root = editor.current;
@@ -394,7 +432,7 @@ function PlanComposer({
     setEmpty(!next.text.trim() && next.apps.length === 0);
     const word = wordBeforeCaret();
     setQuery(word);
-    setOpen(matchApps(word, catalog).length > 0);
+    setOpen(word.trim().length >= 2);
     setActive(0);
     return next;
   }
@@ -949,60 +987,127 @@ function SubfieldAnswer({
   disabled: boolean;
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
 }) {
-  const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((field) => [field.field, field.suggestion && !(field.suggestion.trim().startsWith("{") && field.suggestion.includes(":")) ? field.suggestion : ""])));
+  return (
+    <SubfieldForm
+      fields={fields}
+      variables={variables}
+      disabled={disabled}
+      submitLabel="Send"
+      onSubmit={(payload, display) => onAnswer(question, payload, display)}
+    />
+  );
+}
+
+function SubfieldForm({
+  fields,
+  variables,
+  disabled,
+  submitLabel,
+  onSubmit,
+}: {
+  fields: UiSubfield[];
+  variables: UiVariable[];
+  disabled: boolean;
+  submitLabel: string;
+  onSubmit: (payload: Record<string, string>, display: string) => void;
+}) {
+  const groups = orderedSubfields(fields);
+  const [more, setMore] = useState(false);
+  const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((field) => [field.field, subfieldSeed(field)])));
   const focus = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
-  const ready = fields.every((field) => !field.required || (values[field.field] ?? "").trim());
+  const ready = groups.required.every((field) => (values[field.field] ?? "").trim());
   function insert(token: string) {
     const node = focus.current;
     const key = node?.dataset.field;
     if (!key) return;
     const current = values[key] ?? "";
-    const start = node?.selectionStart ?? current.length;
-    const end = node?.selectionEnd ?? current.length;
+    const start = node.selectionStart ?? current.length;
+    const end = node.selectionEnd ?? current.length;
     const next = insertToken(current, start, end, token);
     setValues((prev) => ({ ...prev, [key]: next.value }));
-    requestAnimationFrame(() => node?.setSelectionRange(next.caret, next.caret));
+    requestAnimationFrame(() => node.setSelectionRange(next.caret, next.caret));
+  }
+  function commit(event: FormEvent) {
+    event.preventDefault();
+    if (!ready) return;
+    const payload: Record<string, string> = {};
+    const bits: string[] = [];
+    for (const field of fields) {
+      const text = (values[field.field] ?? "").trim();
+      if (!text) continue;
+      payload[field.field] = text;
+      bits.push(`${field.label} ${text}`);
+    }
+    onSubmit(payload, bits.join(". "));
   }
   return (
-    <form
-      className="mt-3 space-y-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!ready) return;
-        const payload: Record<string, string> = {};
-        const bits: string[] = [];
-        for (const field of fields) {
-          const text = (values[field.field] ?? "").trim();
-          if (!text) continue;
-          payload[field.field] = text;
-          bits.push(`${field.label} ${text}`);
-        }
-        onAnswer(question, payload, bits.join(". "));
-      }}
-    >
-      {fields.map((field) => (
-        <label key={field.field} className="block text-sm font-semibold">
-          {field.label}
-          {field.kind === "number" ? (
-            <input data-field={field.field} inputMode="decimal" value={values[field.field] ?? ""} disabled={disabled} onFocus={(event) => { focus.current = event.currentTarget; }} onChange={(event) => setValues((prev) => ({ ...prev, [field.field]: event.target.value }))} className="mt-1 min-h-11 w-full rounded-full border border-line bg-ground px-4 text-base font-medium outline-none focus-visible:border-ink" />
-          ) : (
-            <textarea data-field={field.field} rows={2} value={values[field.field] ?? ""} disabled={disabled} onFocus={(event) => { focus.current = event.currentTarget; }} onChange={(event) => setValues((prev) => ({ ...prev, [field.field]: event.target.value }))} className="mt-1 w-full resize-y rounded-2xl border border-line bg-ground px-3 py-2 text-base font-medium outline-none focus-visible:border-ink" />
-          )}
-        </label>
+    <form className="mt-3 space-y-3" onSubmit={commit}>
+      {groups.required.map((field) => (
+        <SubfieldControl key={field.field} field={field} value={values[field.field] ?? ""} variables={variables} disabled={disabled} onFocus={(node) => { focus.current = node; }} onChange={(value) => setValues((prev) => ({ ...prev, [field.field]: value }))} onInsert={insert} />
       ))}
-      {variables.length > 0 && (
-        <div className="flex flex-wrap gap-2">
+      {groups.extra.length > 0 && (
+        <button type="button" className="block min-h-11 text-left text-sm font-semibold text-accent-dark" aria-expanded={more} onClick={() => setMore((value) => !value)}>
+          {more ? "Hide extra details" : "More details"}
+        </button>
+      )}
+      {more && groups.extra.map((field) => (
+        <SubfieldControl key={field.field} field={field} value={values[field.field] ?? ""} variables={variables} disabled={disabled} onFocus={(node) => { focus.current = node; }} onChange={(value) => setValues((prev) => ({ ...prev, [field.field]: value }))} onInsert={insert} />
+      ))}
+      <button type="submit" className="btn-ink disabled:opacity-60" disabled={disabled || !ready}>
+        {submitLabel}
+      </button>
+    </form>
+  );
+}
+
+function SubfieldControl({
+  field,
+  value,
+  variables,
+  disabled,
+  onFocus,
+  onChange,
+  onInsert,
+}: {
+  field: UiSubfield;
+  value: string;
+  variables: UiVariable[];
+  disabled: boolean;
+  onFocus: (node: HTMLInputElement | HTMLTextAreaElement) => void;
+  onChange: (value: string) => void;
+  onInsert: (token: string) => void;
+}) {
+  const help = publicHelp(field.help);
+  const withVariables = field.kind === "text_with_variables";
+  return (
+    <label className="block text-sm font-semibold">
+      {field.label}
+      {help && <span className="mt-0.5 block text-xs font-medium leading-relaxed text-muted">{help}</span>}
+      {field.kind === "date" ? (
+        <input data-field={field.field} type="date" value={value} disabled={disabled} onFocus={(event) => onFocus(event.currentTarget)} onChange={(event) => onChange(event.target.value)} className="mt-1 min-h-11 w-full rounded-full border border-line bg-ground px-4 text-base font-medium outline-none focus-visible:border-ink" />
+      ) : field.kind === "number" ? (
+        <input data-field={field.field} inputMode="decimal" value={value} disabled={disabled} onFocus={(event) => onFocus(event.currentTarget)} onChange={(event) => onChange(event.target.value)} className="mt-1 min-h-11 w-full rounded-full border border-line bg-ground px-4 text-base font-medium outline-none focus-visible:border-ink" />
+      ) : field.kind === "choice" ? (
+        <span className="mt-2 flex flex-wrap gap-2">
+          {field.options.map((option) => (
+            <button key={option.value} type="button" aria-pressed={value === option.value} className={`min-h-11 rounded-full px-3 text-sm font-semibold disabled:opacity-60 ${value === option.value ? "bg-ink text-ground" : "bg-panel ring-1 ring-line"}`} disabled={disabled} onClick={() => onChange(option.value)}>
+              {option.label}
+            </button>
+          ))}
+        </span>
+      ) : (
+        <textarea data-field={field.field} rows={field.kind === "text_with_variables" ? 3 : 2} value={value} disabled={disabled} onFocus={(event) => onFocus(event.currentTarget)} onChange={(event) => onChange(event.target.value)} className="mt-1 w-full resize-y rounded-2xl border border-line bg-ground px-3 py-2 text-base font-medium outline-none focus-visible:border-ink" />
+      )}
+      {withVariables && variables.length > 0 && (
+        <span className="mt-2 flex flex-wrap gap-2">
           {variables.map((variable) => (
-            <button key={variable.token} type="button" className="rounded-full bg-accent-soft px-3 py-2 text-xs font-semibold text-accent-dark disabled:opacity-60" disabled={disabled} onClick={() => insert(variable.token)}>
+            <button key={variable.token} type="button" className="rounded-full bg-accent-soft px-3 py-2 text-xs font-semibold text-accent-dark disabled:opacity-60" disabled={disabled} onClick={() => onInsert(variable.token)}>
               {variable.label}
             </button>
           ))}
-        </div>
+        </span>
       )}
-      <button type="submit" className="btn-ink disabled:opacity-60" disabled={disabled || !ready}>
-        Send
-      </button>
-    </form>
+    </label>
   );
 }
 
@@ -1036,7 +1141,7 @@ function StepSheet({
   swap: SwapProps;
   disabled: boolean;
   onClose: () => void;
-  onOptional: (stepId: string, field: string, value: string | number | boolean) => void;
+  onOptional: (stepId: string, field: string, value: string | number | boolean | Record<string, string | number | boolean>) => void;
 }) {
   const detail = stepDetail(plan, stepId);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -1109,9 +1214,18 @@ function StepSheet({
   );
 }
 
-function OptionalField({ field, variables, disabled, onCommit }: { field: UiOptionalField; variables: UiVariable[]; disabled: boolean; onCommit: (value: string | number | boolean) => void }) {
+function OptionalField({ field, variables, disabled, onCommit }: { field: UiOptionalField; variables: UiVariable[]; disabled: boolean; onCommit: (value: string | number | boolean | Record<string, string>) => void }) {
   const help = publicHelp(field.help);
   const initial = optionalInitial(field);
+  if (field.kind === "object" && field.subfields.length > 0) {
+    return (
+      <div>
+        <p className="text-sm font-semibold">{field.label}</p>
+        {help && <p className="mt-0.5 text-xs leading-relaxed text-muted">{help}</p>}
+        <SubfieldForm fields={field.subfields} variables={variables} disabled={disabled} submitLabel="Use this" onSubmit={(payload) => onCommit(payload)} />
+      </div>
+    );
+  }
   return (
     <div>
       <p className="text-sm font-semibold">{field.label}</p>
