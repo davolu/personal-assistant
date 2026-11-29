@@ -307,6 +307,7 @@ export function AutomatiaClient() {
         body: JSON.stringify({
         approved: true,
         approved_ids: approvedIds,
+        request,
         listener: askedForListener(request),
         start_at: startAt,
         prior: startAt ? outputsRef.current : {},
