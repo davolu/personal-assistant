@@ -237,9 +237,66 @@ export function idFromLink(value: string): string {
 
 export function resourceName(request: string, field: string): string {
   const titled = request.match(/\btitled\s+([A-Za-z0-9][A-Za-z0-9_-]{0,40})/i)?.[1]?.trim();
-  if (titled) return `${titled} emails`.replace(/\s+/g, " ").slice(0, 80);
+  if (titled && /\b(e-?mails?)\b/i.test(request)) return `${titled} emails`.slice(0, 80);
+  if (titled) return titled.slice(0, 80);
+  const topic = request.match(/\b(comments?|emails?|messages?|issues?|reviews?|posts?)\b/i)?.[1]?.toLowerCase();
+  const source = (request.match(/\b[A-Z][A-Za-z0-9]+\b/g) ?? []).find((word) => !/^(Check|Add|Google|Sheet|Sheets|Today)$/.test(word));
+  if (source && topic) return `${source} ${topic}`.slice(0, 80);
   const noun = field.replace(/_id$/i, "").replace(/[_-]+/g, " ").trim();
   return noun ? `New ${noun}`.slice(0, 80) : "New item";
+}
+
+export function timeWindow(request: string, now = new Date()): { start: Date; label: string } | null {
+  if (/\btoday\b/i.test(request)) {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    return { start, label: "today" };
+  }
+  if (/\bthis week\b/i.test(request)) {
+    const start = new Date(now);
+    const day = start.getDay();
+    start.setDate(start.getDate() - (day === 0 ? 6 : day - 1));
+    start.setHours(0, 0, 0, 0);
+    return { start, label: "this week" };
+  }
+  return null;
+}
+
+export function dateField(names: string[]): string {
+  return names.find((name) => /after|since|from|start|published/i.test(name)) ?? names[0] ?? "";
+}
+
+export function missingRequiredIds(args: Record<string, unknown>, required: string[]): string[] {
+  return required.filter((field) => isIdField(field) && !usableId(args[field]));
+}
+
+export function applyTimeWindow(args: Record<string, unknown>, dateFields: string[], start: Date): boolean {
+  const field = dateField(dateFields);
+  if (!field) return false;
+  args[field] = start.toISOString();
+  return true;
+}
+
+export function filterSince(data: unknown, start: Date): unknown {
+  if (Array.isArray(data)) {
+    const records = data.filter(isRecord);
+    if (records.length !== data.length) return data;
+    const dated = records.filter((record) => {
+      const when = recordTime(record);
+      return when === null || when >= start.getTime();
+    });
+    return dated.length === records.length ? data : dated;
+  }
+  if (!isRecord(data)) return data;
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) next[key] = filterSince(value, start);
+  return next;
+}
+
+export function plainMissing(app: string, field: string, tool: string | null = "", title = ""): string {
+  const noun = field.replace(/_ids?$/i, "").replace(/[_-]+/g, " ").trim() || "item";
+  const purpose = /comment/i.test(`${tool} ${title}`) ? "to read comments from" : "before I can continue";
+  return `${app || "That app"} needs a ${noun} ${purpose}.`;
 }
 
 const ROW_FIELD = /^(values|rows|cells|table)$/i;
@@ -340,6 +397,17 @@ export function selfIdentity(data: unknown): { id: string; label: string }[] {
     }
     for (const value of Object.values(node)) walk(value, depth + 1);
   }
+}
+
+export function describeTool(raw: unknown): { required: string[]; dateFields: string[] } {
+  const props = inputProperties(raw);
+  const fn = isRecord(raw) && isRecord((raw as { function?: unknown }).function) ? ((raw as { function: Record<string, unknown> }).function) : null;
+  const input = isRecord(raw) ? (raw as { input_parameters?: unknown; inputParameters?: unknown }).input_parameters ?? (raw as { inputParameters?: unknown }).inputParameters ?? fn?.parameters : null;
+  const required = isRecord(input) && Array.isArray(input.required) ? input.required.filter((item): item is string => typeof item === "string") : [];
+  return {
+    required: required.filter((field) => isIdField(field)),
+    dateFields: Object.keys(props).filter((name) => /date|time|after|since|published/i.test(name)),
+  };
 }
 
 export function inputProperties(raw: unknown): Record<string, unknown> {
@@ -604,7 +672,7 @@ export function resultCopy(step: Pick<LiveStep, "appName" | "title" | "tool" | "
   return { text: named ? `${named}.` : `Done in ${app}.`, items, link };
 }
 
-export function explainFailure(error: unknown, step: { appName: string; args: Record<string, unknown> }): { text: string; field: string | null } {
+export function explainFailure(error: unknown, step: { appName: string; args: Record<string, unknown>; tool?: string | null; title?: string }): { text: string; field: string | null } {
   const raw = (error instanceof Error ? error.message : typeof error === "string" ? error : "").toLowerCase();
   const idField = Object.keys(step.args).find((field) => isIdField(field)) ?? null;
   const channel = Object.keys(step.args).find((field) => /channel/i.test(field)) ?? (idField && /channel/i.test(idField) ? idField : null);
@@ -617,7 +685,8 @@ export function explainFailure(error: unknown, step: { appName: string; args: Re
     const noun = idField.replace(/_id$/i, "").replace(/[_-]+/g, " ");
     return { text: `I couldn't find that ${noun} in ${step.appName || "that app"}. Pick one:`, field: idField };
   }
-  return { text: publicRunError(error), field: null };
+  logAutomatia("run", "step_failed", { app: step.appName, detail: safeErrorDetail(error) });
+  return { text: publicRunError(error, { app: step.appName, tool: step.tool, title: step.title }), field: null };
 }
 
 export function isSafeTool(tool: string): boolean {
@@ -712,9 +781,11 @@ export function doneLine(step: Pick<LiveStep, "kind" | "appName" | "tool" | "tit
   return resultCopy(step, data).text;
 }
 
-export function publicRunError(error: unknown): string {
+export function publicRunError(error: unknown, hint?: { app?: string; tool?: string | null; title?: string }): string {
   const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   const text = raw.replace(/\s+/g, " ").trim();
+  const named = text.match(/\b([a-z][a-z0-9]*_id)\b/i)?.[1] || text.match(/\b([a-z]+Id)\b/)?.[1]?.replace(/Id$/, "_id");
+  if (named && /required|missing|must|need/i.test(text)) return plainMissing(hint?.app || "That app", named, hint?.tool, hint?.title);
   if (!text) return "That step didn't go through. Nothing after it ran.";
   if (/api[_-]?key|x-api-key|bearer |secret|\bsk-|composio_api|\btoken\b/i.test(text)) return "That step didn't go through. Nothing after it ran.";
   if (/not connected|no_connection|connected account|initiate a connection/i.test(text)) return "Connect the app first, then try again.";
@@ -723,11 +794,24 @@ export function publicRunError(error: unknown): string {
   return text;
 }
 
+export function safeErrorDetail(error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return raw.replace(/\bsk-[A-Za-z0-9]+\b/g, "…").replace(/bearer\s+\S+/gi, "bearer …").replace(/\s+/g, " ").trim().slice(0, 180);
+}
+
 export async function runLiveSteps(
   steps: LiveStep[],
   execute: (tool: string, args: Record<string, unknown>) => Promise<ToolOutcome>,
   emit: (event: RunEvent) => void,
-  options?: { listener?: boolean; startAt?: string | null; prior?: Record<string, unknown>; request?: string; followUp?: (args: Record<string, unknown>) => Promise<ToolOutcome> },
+  options?: {
+    listener?: boolean;
+    startAt?: string | null;
+    prior?: Record<string, unknown>;
+    request?: string;
+    followUp?: (args: Record<string, unknown>) => Promise<ToolOutcome>;
+    describe?: (tool: string) => Promise<{ required: string[]; dateFields: string[] } | null>;
+    listIds?: (tool: string, field: string) => Promise<{ id: string; label: string }[]>;
+  },
 ): Promise<void> {
   const outputs: Record<string, unknown> = { ...(options?.prior ?? {}) };
   let started = !options?.startAt;
@@ -750,22 +834,54 @@ export async function runLiveSteps(
       emit({ type: "step", step_id: step.id, status: "failed", text: "That step didn't go through.", items: [], link: null, field: null });
       return;
     }
+    const described = options?.describe ? await options.describe(step.tool) : null;
+    const window = timeWindow(options?.request ?? "");
+    const dated = Boolean(window && described && applyTimeWindow(args, described.dateFields, window.start));
+    const missing = described ? missingRequiredIds(args, described.required) : [];
+    if (missing.length) {
+      const field = missing[0] ?? "";
+      const items = options?.listIds ? (await options.listIds(step.tool, field)).slice(0, 5) : [];
+      if (!items.length) {
+        emit({ type: "step", step_id: step.id, status: "failed", text: plainMissing(step.appName, field, step.tool ?? "", step.title), items: [], link: null, field });
+        return;
+      }
+      logAutomatia("run", "fan_out", { tool: step.tool, field, count: items.length });
+      const merged: unknown[] = [];
+      let firstError = "";
+      for (const item of items) {
+        const one = await execute(step.tool, { ...args, [field]: item.id });
+        if (one.ok) merged.push(one.data);
+        else if (!firstError) firstError = one.error;
+      }
+      if (!merged.length) {
+        const explained = explainFailure(firstError, { appName: step.appName, args, tool: step.tool, title: step.title });
+        emit({ type: "step", step_id: step.id, status: "failed", text: explained.text, items: [], link: null, field: explained.field });
+        return;
+      }
+      const combined = dated || !window ? { items: merged } : filterSince({ items: merged }, window.start);
+      outputs[step.id] = combined;
+      if (step.kind === "trigger") outputs.trigger = combined;
+      const shown = resultCopy(step, combined);
+      emit({ type: "step", step_id: step.id, status: "done", text: shown.text, items: shown.items, link: shown.link, field: null, data: combined });
+      continue;
+    }
     logAutomatia("run", "step_args", { tool: step.tool, rows: gridRows(args.values), range: text(args.range).slice(0, 40), title: text(args.title || args.name).slice(0, 80), query: text(args.query || args.q).slice(0, 60), limit: typeof args.max_results === "number" ? args.max_results : typeof args.maxResults === "number" ? args.maxResults : -1 });
     const result = await execute(step.tool, args);
     if (!result.ok) {
-      const explained = explainFailure(result.error, { appName: step.appName, args });
+      const explained = explainFailure(result.error, { appName: step.appName, args, tool: step.tool, title: step.title });
       emit({ type: "step", step_id: step.id, status: "failed", text: explained.text, items: [], link: null, field: explained.field });
       return;
     }
-    outputs[step.id] = result.data ?? {};
-    if (step.kind === "trigger") outputs.trigger = result.data ?? {};
-    const shown = resultCopy(step, result.data);
-    logAutomatia("run", "step_result", { tool: step.tool, updated_rows: confirmedRowCount(result.data) ?? -1, titled: Boolean(nameOf(result.data)), linked: Boolean(shown.link) });
-    if (isRowWrite(step) && (confirmedRowCount(result.data) ?? 0) <= 0) {
+    const data = !dated && window ? filterSince(result.data, window.start) : result.data;
+    outputs[step.id] = data ?? {};
+    if (step.kind === "trigger") outputs.trigger = data ?? {};
+    const shown = resultCopy(step, data);
+    logAutomatia("run", "step_result", { tool: step.tool, updated_rows: confirmedRowCount(data) ?? -1, titled: Boolean(nameOf(data)), linked: Boolean(shown.link) });
+    if (isRowWrite(step) && (confirmedRowCount(data) ?? 0) <= 0) {
       emit({ type: "step", step_id: step.id, status: "failed", text: shown.text, items: [], link: shown.link, field: null });
       return;
     }
-    emit({ type: "step", step_id: step.id, status: "done", text: shown.text, items: shown.items, link: shown.link, field: null, data: result.data ?? {} });
+    emit({ type: "step", step_id: step.id, status: "done", text: shown.text, items: shown.items, link: shown.link, field: null, data: data ?? {} });
   }
   if (options?.followUp && needsRowFollowUp(steps, options.request ?? "")) {
     const records = latestRecords(outputs);
@@ -862,6 +978,20 @@ function deepText(node: unknown, keys: string[], depth = 0): string {
     if (nested) return nested;
   }
   return "";
+}
+
+function recordTime(record: Record<string, unknown>): number | null {
+  const direct = firstText(record, ["publishedAt", "published_at", "updatedAt", "updated_at", "created_at", "createdAt", "date"]);
+  if (direct) {
+    const parsed = Date.parse(direct);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  for (const value of Object.values(record)) {
+    if (!isRecord(value)) continue;
+    const nested = recordTime(value);
+    if (nested !== null) return nested;
+  }
+  return null;
 }
 
 function usableId(value: unknown): boolean {

@@ -1,4 +1,4 @@
-import { allowAnotherRun, chooseAppendTool, logAutomatia, normalizeListedTool, parseLiveRun, publicRunError, rememberedRuns, rememberRun, runLiveSteps, slugBag, type ListedTool, type RunEvent } from "@/lib/automatia-live";
+import { allowAnotherRun, chooseAppendTool, chooseListTool, describeTool, extractOptions, logAutomatia, normalizeListedTool, parseLiveRun, publicRunError, rememberedRuns, rememberRun, runLiveSteps, slugBag, type ListedTool, type RunEvent } from "@/lib/automatia-live";
 import { connectionSnapshot } from "@/lib/connection-status";
 import { createComposioProvider } from "@/lib/composio-provider";
 import { getSession } from "@/lib/session";
@@ -48,6 +48,28 @@ export async function POST(request: Request) {
           startAt: parsed.startAt,
           prior,
           request: requestText,
+          describe: async (tool) => {
+            const raw = await rawTool(tool);
+            return raw ? describeTool(raw) : null;
+          },
+          listIds: async (tool, field) => {
+            const toolkit = tool.split("_")[0]?.toLowerCase() ?? "";
+            const list = toolkit ? chooseListTool(await listToolkitTools(toolkit), { field, label: field }) : null;
+            if (!list) {
+              logAutomatia("run", "no_list_tool", { tool, field });
+              return [];
+            }
+            try {
+              const outcome = await provider.call(userId, list.slug, { max_results: 5, maxResults: 5 });
+              if (!outcome.ok) {
+                logAutomatia("run", "list_failed", { tool: list.slug, code: outcome.error?.code || "failed" });
+                return [];
+              }
+              return extractOptions(outcome.data).slice(0, 5);
+            } catch {
+              return [];
+            }
+          },
           followUp: async (args) => {
             const create = parsed.steps.find((step) => step.tool && /_CREATE_/.test(step.tool));
             const toolkit = (create?.tool ?? "").split("_")[0]?.toLowerCase() ?? "";
@@ -80,6 +102,18 @@ export async function POST(request: Request) {
       "x-accel-buffering": "no",
     },
   });
+}
+
+async function rawTool(tool: string): Promise<unknown> {
+  try {
+    const { Composio } = await import("@composio/core");
+    const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+    const raw = (await composio.tools.getRawComposioTools({ tools: [tool] })) as unknown;
+    const list = Array.isArray(raw) ? raw : [];
+    return list.find((item) => normalizeListedTool(item)?.slug === tool) ?? list[0] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 async function listToolkitTools(toolkit: string): Promise<ListedTool[]> {

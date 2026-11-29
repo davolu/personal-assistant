@@ -216,7 +216,7 @@ export function ChatView({
           if (frame.type === "change") return <ChangeBubble key={`change-${index}`} text={frame.text} />;
           if (frame.type === "error") return <ErrorBubble key={`error-${index}`} text={frame.text} />;
           if (frame.type === "note") return <NoteBubble key={`note-${index}`} text={frame.text} />;
-          if (frame.type === "progress") return <ProgressBubble key={`progress-${index}`} text={frame.text} status={frame.status} items={frame.items} link={frame.link} />;
+          if (frame.type === "progress") return <ProgressBubble key={`progress-${index}`} text={frame.text} status={frame.status} items={frame.items} link={frame.link} onRetry={frame.status === "failed" ? onAgain : undefined} />;
           if ((frame.type === "action" || frame.type === "approve") && plan) {
             return <ConfirmBubble key="confirm" plan={plan} text={context?.confirmText} busy={loading || offerBusy} onRun={onRun} onCancel={frame.type === "approve" ? onCloseReview : onCancel} />;
           }
@@ -1046,8 +1046,8 @@ function AskBubble({ ask, plan, disabled, prompt, onAnswer }: { ask: FieldAsk; p
   );
 }
 
-function ProgressBubble({ text, status, items, link }: { text: string; status: "running" | "done" | "failed"; items?: { title: string; subtitle: string }[]; link?: string | null }) {
-  if (status === "failed" && !(items && items.length)) return <ErrorBubble text={text} />;
+function ProgressBubble({ text, status, items, link, onRetry }: { text: string; status: "running" | "done" | "failed"; items?: { title: string; subtitle: string }[]; link?: string | null; onRetry?: () => void }) {
+  if (status === "failed" && !(items && items.length)) return <ErrorBubble text={text} onRetry={onRetry} />;
   return (
     <div className={`flex flex-col gap-2 ${BUBBLE}`}>
       <Speech text={text} />
@@ -1287,11 +1287,18 @@ function NoteBubble({ text }: { text: string }) {
   return <p className="chat-rise text-sm font-medium text-muted">{text}</p>;
 }
 
-function ErrorBubble({ text }: { text: string }) {
+function ErrorBubble({ text, onRetry }: { text: string; onRetry?: () => void }) {
   return (
-    <p role="alert" className={`chat-rise rounded-3xl bg-danger-soft px-4 py-3 text-sm font-medium text-danger ${BUBBLE}`}>
-      {text}
-    </p>
+    <div className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
+      <p role="alert" className="rounded-3xl bg-danger-soft px-4 py-3 text-sm font-medium text-danger">
+        {text}
+      </p>
+      {onRetry && (
+        <button type="button" className="min-h-11 self-start rounded-full bg-yellow px-3 text-sm font-semibold text-ink" onClick={onRetry}>
+          Retry
+        </button>
+      )}
+    </div>
   );
 }
 
