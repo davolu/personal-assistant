@@ -975,6 +975,19 @@ export function AutomatiaClient() {
         const ids = plan.steps.filter((step) => step.writes || step.risky || step.requires_approval).map((step) => step.id);
         void runApproved(ids);
       }}
+      onUtilityMode={(stepId, mode) => {
+        if (!plan) return;
+        setPhase({
+          name: "ready",
+          plan: {
+            ...plan,
+            steps: plan.steps.map((step) => (step.id === stepId ? { ...step, args: { ...step.args, mode: { value: mode, source: "mode", auto: true } } } : step)),
+          },
+          request,
+          editing: false,
+          notice: phase.name === "ready" ? phase.notice : "",
+        });
+      }}
     />
   );
 }

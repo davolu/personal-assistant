@@ -100,6 +100,7 @@ export function ChatView({
   onGap,
   onFix,
   onAgain,
+  onUtilityMode,
 }: {
   log: ChatLogEntry[];
   plan: Plan | null;
@@ -130,6 +131,7 @@ export function ChatView({
   onGap: (value: string, display: string) => void;
   onFix: (value: string, display: string) => void;
   onAgain: () => void;
+  onUtilityMode?: (stepId: string, mode: string) => void;
 }) {
   const [openStep, setOpenStep] = useState<string | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -234,7 +236,7 @@ export function ChatView({
           if (frame.type === "note") return <NoteBubble key={`note-${index}`} text={frame.text} />;
           if (frame.type === "progress") return <ProgressBubble key={`progress-${index}`} text={frame.text} status={frame.status} items={frame.items} link={frame.link} onRetry={frame.status === "failed" ? onAgain : undefined} />;
           if ((frame.type === "action" || frame.type === "approve") && plan) {
-            return <ConfirmBubble key="confirm" plan={plan} text={context?.confirmText} busy={loading || offerBusy} blocked={context?.runBlock} onRun={onRun} onCancel={frame.type === "approve" ? onCloseReview : onCancel} />;
+            return <ConfirmBubble key="confirm" plan={plan} text={context?.confirmText} busy={loading || offerBusy} blocked={context?.runBlock} onRun={onRun} onCancel={frame.type === "approve" ? onCloseReview : onCancel} onUtilityMode={onUtilityMode} />;
           }
           if (frame.type === "gap") return <AskBubble key={`gap-${frame.ask.stepId}-${frame.ask.field}`} ask={frame.ask} plan={plan} disabled={loading} onAnswer={onGap} />;
           if (frame.type === "fix") return <AskBubble key={`fix-${frame.ask.stepId}-${frame.ask.field}`} ask={frame.ask} plan={plan} disabled={loading} onAnswer={onFix} prompt={frame.ask.label} />;
@@ -940,12 +942,20 @@ function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullabl
   );
 }
 
-function ConfirmBubble({ plan, text, busy, blocked, onRun, onCancel }: { plan: Plan; text?: string; busy: boolean; blocked?: string; onRun: (approvedIds: string[]) => void; onCancel: () => void }) {
+function ConfirmBubble({ plan, text, busy, blocked, onRun, onCancel, onUtilityMode }: { plan: Plan; text?: string; busy: boolean; blocked?: string; onRun: (approvedIds: string[]) => void; onCancel: () => void; onUtilityMode?: (stepId: string, mode: string) => void }) {
   const ids = approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id);
   const line = text?.trim() || confirmFromPlan(plan);
+  const summary = plan.steps.find((step) => step.tool === "UTILITY_SUMMARISE");
+  const mode = summary ? String(summary.args.mode?.value ?? "extractive") : "";
   return (
     <div data-approve className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
       <Speech text={blocked || line} />
+      {summary && onUtilityMode ? (
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${mode !== "abstractive" ? "bg-ink text-ground" : "bg-panel text-ink ring-1 ring-line"}`} aria-pressed={mode !== "abstractive"} onClick={() => onUtilityMode(summary.id, "extractive")}>Keep their words</button>
+          <button type="button" className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${mode === "abstractive" ? "bg-ink text-ground" : "bg-panel text-ink ring-1 ring-line"}`} aria-pressed={mode === "abstractive"} onClick={() => onUtilityMode(summary.id, "abstractive")}>Say it freshly</button>
+        </div>
+      ) : null}
       <div className="flex flex-wrap gap-2">
         <button type="button" className="btn-ink disabled:opacity-50" disabled={busy || Boolean(blocked)} onClick={() => onRun(ids)}>
           Approve & run
