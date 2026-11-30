@@ -59,7 +59,7 @@ export async function POST(request: Request) {
   }
   const provider = createComposioProvider({ slugsForUser: async () => slugBag(snapshot.active) });
   const args: Record<string, unknown> = {};
-  if (match.queryArg && hint.query) args[match.queryArg] = hint.query;
+  if (match.queryArg) args[match.queryArg] = hint.query ?? "";
   try {
     const outcome = await provider.call(session.user.id, match.slug, args);
     if (!outcome.ok) {

@@ -544,8 +544,10 @@ export function publicHelp(help: string | null | undefined): string | null {
   if (!help) return null;
   const text = help.trim();
   if (!text) return null;
-  if (/\b(llm|gpt|claude|gemini|schema|slug|endpoint|gliner|webhook|yyyy|iso\s*8601|iana|rrule|immutable|identifier)\b/i.test(text)) return null;
-  return text.length > 220 ? `${text.slice(0, 217)}…` : text;
+  if (/\b(llm|gpt|claude|gemini|schema|slug|endpoint|gliner|webhook|yyyy|iso\s*8601|iana|rrule|immutable|identifier|uuid|critical|parameter|property)\b/i.test(text)) return null;
+  if (/\bmust be\b/i.test(text) || /\b1\)/.test(text)) return null;
+  if (text.length > 140) return null;
+  return text;
 }
 
 export function friendlyBindings(text: string, plan: Plan): string {
@@ -796,7 +798,7 @@ export function assistantOpening(plan: Plan): string {
   const trigger = steps.find((step) => step.kind === "trigger") ?? plan.steps.find((step) => step.kind === "trigger");
   const actions = steps.filter((step) => step.kind !== "trigger");
   const watch = watchLine(plan);
-  const work = narrateSteps(actions.length ? actions : plan.steps.filter((step) => step.kind !== "trigger").map((step) => ({ title: step.title, text: step.text, app: step.app ? { name: step.app.name } : null })));
+  const work = narrateSteps(actions.length ? actions : plan.steps.filter((step) => step.kind !== "trigger").map((step) => ({ title: step.title, text: step.text, app: step.app ? { name: step.app.name } : null })), plan.request);
   if (watch && work) return `Got it. ${watch} Then I'll ${work}.`;
   if (watch) return `Got it. ${watch}`;
   if (work) return `Got it. I'll ${work}.`;
@@ -819,23 +821,33 @@ function watchLine(plan: Plan): string {
   return "";
 }
 
-function narrateSteps(steps: { title?: string; text?: string; app?: { name?: string } | null }[]): string {
+function narrateSteps(steps: { title?: string; text?: string; app?: { name?: string } | null }[], request = ""): string {
   const parts: string[] = [];
+  const called = quotedName(request);
   for (let index = 0; index < steps.length; index += 1) {
-    const title = `${steps[index]?.title ?? ""} ${steps[index]?.text ?? ""}`.trim();
+    const titleOnly = steps[index]?.title?.trim() ?? "";
+    const title = `${titleOnly} ${steps[index]?.text ?? ""}`.trim();
     const app = steps[index]?.app?.name?.trim() || "an app";
-    if (isPostStep(title)) {
+    if (isPostStep(titleOnly)) {
       const apps = [app];
-      while (index + 1 < steps.length && isPostStep(`${steps[index + 1]?.title ?? ""} ${steps[index + 1]?.text ?? ""}`)) {
+      while (index + 1 < steps.length && isPostStep(steps[index + 1]?.title ?? "")) {
         index += 1;
         apps.push(steps[index]?.app?.name?.trim() || "an app");
       }
       parts.push(`post it to ${andList(apps)}`);
       continue;
     }
-    if (/\b(generat|creat|mak|render|produc)\w*/i.test(title)) {
-      const thing = /\bvideo\b/i.test(title) ? "the video" : /\bimage\b/i.test(title) ? "the image" : "it";
-      parts.push(`make ${thing} in ${app}`);
+    if (/\b(generat|render)\w*/i.test(titleOnly) && /\bvideo\b/i.test(titleOnly)) {
+      parts.push(`make the video in ${app}`);
+      continue;
+    }
+    if (/\b(generat|render)\w*/i.test(titleOnly) && /\bimage\b/i.test(titleOnly)) {
+      parts.push(`make the image in ${app}`);
+      continue;
+    }
+    if (/\b(creat|mak)\w*/i.test(titleOnly)) {
+      const thing = madeThing(titleOnly);
+      parts.push(called && thing !== "it" ? `create ${thing} "${called}" in ${app}` : `make ${thing} in ${app}`);
       continue;
     }
     if (/\b(fetch|check|read|get|list|search)\b/i.test(title)) {
@@ -846,6 +858,19 @@ function narrateSteps(steps: { title?: string; text?: string; app?: { name?: str
     parts.push(`${verb} in ${app}`);
   }
   return parts.join(", then ");
+}
+
+function madeThing(title: string): string {
+  const objects = ["page", "document", "spreadsheet", "sheet", "message", "event", "task", "note", "file", "folder", "database", "row"];
+  const found = objects.find((word) => new RegExp(`\\b${word}s?\\b`, "i").test(title));
+  return found ? `the ${found}` : "it";
+}
+
+function quotedName(text: string): string {
+  const quoted = text.match(/["“]([^"”]{2,80})["”]/)?.[1]?.trim();
+  if (quoted) return quoted;
+  const called = text.match(/\b(?:called|named)\s+([^.\n]+)/i)?.[1]?.replace(/\s+in\s+\S.*$/i, "").trim();
+  return called?.replace(/[.?!]+$/, "") ?? "";
 }
 
 function isPostStep(title: string): boolean {

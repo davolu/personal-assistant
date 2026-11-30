@@ -117,7 +117,7 @@ export function normalizeListedTool(raw: unknown): ListedTool | null {
 }
 
 export function chooseListTool(tools: ListedTool[], hint: { field: string; label?: string; help?: string | null }): ListedTool | null {
-  const nouns = hintTokens(hint.field, hint.label ?? "", hint.help);
+  const nouns = fieldSearchNouns(hint.field, hint.label ?? "", hint.help);
   if (nouns.length === 0) return null;
   const eligible = tools.filter((tool) => isListTool(tool.slug) && tool.required.every((name) => name === tool.queryArg));
   const identified = eligible.filter((tool) => tool.outputHasIdentity);
@@ -127,8 +127,10 @@ export function chooseListTool(tools: ListedTool[], hint: { field: string; label
     const score = scoreTool(tool, nouns);
     if (!best || score > best.score) best = { tool, score };
   }
-  if (!best || best.score < 1) return null;
-  return best.tool;
+  if (best && best.score >= 1) return best.tool;
+  if (!isIdField(hint.field, hint.label, hint.help)) return null;
+  const searches = eligible.filter((tool) => /_SEARCH_/.test(tool.slug));
+  return searches[0] ?? eligible.find((tool) => /_LIST_|_FETCH_|_FIND_/.test(tool.slug)) ?? null;
 }
 
 export function extractOptions(data: unknown): { id: string; label: string }[] {
@@ -224,6 +226,10 @@ export function acceptTypedPick(input: { typed: string; options: { id: string; l
 
 export function idFromLink(value: string): string {
   const trimmed = value.trim();
+  const dashed = trimmed.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0];
+  if (dashed) return dashed.toLowerCase();
+  const compact = trimmed.match(/([0-9a-f]{32})(?=[^0-9a-f]|$)/i)?.[1];
+  if (compact) return `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(12, 16)}-${compact.slice(16, 20)}-${compact.slice(20)}`.toLowerCase();
   if (!/^https?:\/\//i.test(trimmed)) return "";
   try {
     const parts = new URL(trimmed).pathname.split("/").filter(Boolean);
@@ -369,7 +375,7 @@ export function chooseAppendTool(tools: ListedTool[]): ListedTool | null {
 
 export function chooseCreateTool(tools: ListedTool[], field: string): ListedTool | null {
   const nouns = hintTokens(field, "", null);
-  const eligible = tools.filter((tool) => /(^|_)CREATE(_|$)/.test(tool.slug.toUpperCase()) && classifyEffect(tool.slug) !== "read");
+  const eligible = tools.filter((tool) => /(^|_)CREATE(_|$)/.test(tool.slug.toUpperCase()) && classifyEffect(tool.slug) !== "read" && !createNeedsSameId(tool, field));
   let best: { tool: ListedTool; score: number } | null = null;
   for (const tool of eligible) {
     const score = scoreTool(tool, nouns);
@@ -1180,6 +1186,20 @@ function scoreTool(tool: ListedTool, nouns: string[]): number {
   }
   if (score > 0 && /_LIST_|_SEARCH_|_FIND_/.test(tool.slug)) score += 1;
   return score;
+}
+
+function fieldSearchNouns(field: string, label: string, help?: string | null): string[] {
+  const stem = field.toLowerCase().replace(/_id$/, "").replace(/s$/, "");
+  const extra = stem === "parent" ? ["page", "database", "folder"] : stem === "page" ? ["page"] : stem === "database" ? ["database"] : stem === "folder" ? ["folder"] : [];
+  return [...new Set([...hintTokens(field, label, help), ...extra, stem].filter((token) => token.length > 2 && !STOP.has(token)))];
+}
+
+function createNeedsSameId(tool: ListedTool, field: string): boolean {
+  const asked = field.toLowerCase().replace(/_id$/, "");
+  return tool.required.some((name) => {
+    const stem = name.toLowerCase().replace(/_id$/, "");
+    return stem === asked || (asked === "parent" && ["page", "database", "folder"].includes(stem));
+  });
 }
 
 function hintTokens(field: string, label: string, help?: string | null): string[] {

@@ -197,6 +197,14 @@ test("the opening summarises every step and connect comes before questions", () 
   });
   assert.ok(plan);
   assert.equal(assistantOpening(plan), "Got it. I'll make the video in Higgsfield, then post it to TikTok, YouTube and Instagram.");
+  const page = asPlan({
+    request: "Create a page for my next video idea called AI agents for beginners",
+    steps: [{ id: "s1", kind: "action", title: "Create page", app: { name: "Notes", slug: "notes" }, depends_on: [], args: {}, missing: [] }],
+    ui: [{ type: "summary", text: "1 action", trigger_count: 0, action_count: 1, complete: false, steps: [{ step_id: "s1", kind: "action", status: "needs_input", title: "Create page", text: "Create a page for my next video idea called AI agents for beginners", app: { name: "Notes" } }] }],
+  });
+  assert.ok(page);
+  assert.equal(assistantOpening(page), 'Got it. I\'ll create the page "AI agents for beginners" in Notes.');
+  assert.equal(publicHelp("CRITICAL: Must be either: 1) A valid UUID in dashed format"), null);
   const question = activeQuestion(plan);
   assert.ok(question);
   const waiting = chatFrames([{ id: "u1", type: "user", text: "Generate AI viral videos" }, { id: "q1", type: "question", question }], plan, false, {
