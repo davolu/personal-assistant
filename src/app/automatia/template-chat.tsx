@@ -1,20 +1,23 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { TemplateCard } from "@/lib/n8n-templates";
+import type { WorkflowFile } from "@/lib/n8n-workflow";
 
 const WORD_MS = 32;
 
-type Payload = { reply: string; instructions: string[]; cards: TemplateCard[] };
+type Card = { name: string; steps: string[]; apps: string[]; workflow: WorkflowFile };
+type Payload = { reply: string; instructions: string[]; card: Card };
 
 export function TemplateChat() {
   const [draft, setDraft] = useState("");
   const [request, setRequest] = useState("");
   const [reply, setReply] = useState("");
   const [shown, setShown] = useState(0);
-  const [cards, setCards] = useState<TemplateCard[]>([]);
-  const [index, setIndex] = useState(0);
-  const [chosen, setChosen] = useState<TemplateCard | null>(null);
+  const [card, setCard] = useState<Card | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [edits, setEdits] = useState<string[]>([]);
+  const [addition, setAddition] = useState("");
+  const [chosen, setChosen] = useState<Card | null>(null);
   const [instructions, setInstructions] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -39,46 +42,43 @@ export function TemplateChat() {
     return () => window.clearTimeout(timer);
   }, [reply, shown]);
 
-  async function ask(text: string) {
+  async function ask(text: string, steps?: string[]) {
     const next = text.trim();
     if (!next || busy) return;
     setBusy(true);
     setError("");
     setRequest(next);
-    setDraft("");
+    if (!steps) setDraft("");
     setReply("");
     setShown(0);
-    setCards([]);
-    setIndex(0);
+    setCard(null);
+    setEditing(false);
     setChosen(null);
     setCreated("");
     setConfirmCreate(false);
     try {
-      const response = await fetch("/api/automatia/templates", {
+      const response = await fetch("/api/automatia/workflow", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: next }),
+        body: JSON.stringify({ text: next, steps }),
       });
       const data = (await response.json().catch(() => null)) as Payload | { error?: string } | null;
-      if (!response.ok || !data || !("cards" in data)) {
-        setError((data && "error" in data && data.error) || "I couldn't find a workflow. Try again.");
+      if (!response.ok || !data || !("card" in data)) {
+        setError((data && "error" in data && data.error) || "I couldn't build that. Try again.");
         return;
       }
       setReply(data.reply);
       setInstructions(data.instructions);
-      setCards(data.cards);
+      setCard(data.card);
+      setEdits(data.card.steps);
     } catch {
-      setError("I couldn't find a workflow. Try again.");
+      setError("I couldn't build that. Try again.");
     } finally {
       setBusy(false);
     }
   }
 
-  const card = cards[index];
-  const talking = reply.length > 0 && shown < reply.length;
-  const visibleReply = reply.slice(0, shown);
-
-  function download(current: TemplateCard) {
+  function download(current: Card) {
     const blob = new Blob([JSON.stringify(current.workflow, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -88,12 +88,12 @@ export function TemplateChat() {
     URL.revokeObjectURL(url);
   }
 
-  async function copy(current: TemplateCard) {
+  async function copy(current: Card) {
     await navigator.clipboard.writeText(JSON.stringify(current.workflow, null, 2));
     setCopied(true);
   }
 
-  async function create(current: TemplateCard) {
+  async function create(current: Card) {
     setError("");
     const response = await fetch("/api/automatia/n8n", {
       method: "POST",
@@ -102,19 +102,22 @@ export function TemplateChat() {
     });
     const data = (await response.json().catch(() => null)) as { name?: string; error?: string } | null;
     if (!response.ok) {
-      setError(data?.error || "I couldn't create it in n8n.");
+      setError(data?.error || "I couldn't create it.");
       return;
     }
     setCreated(data?.name || current.name);
     setConfirmCreate(false);
   }
 
+  const talking = reply.length > 0 && shown < reply.length;
+  const visibleReply = reply.slice(0, shown);
+
   return (
     <div className="automatia-frame mx-auto flex w-full max-w-3xl flex-col px-3 pt-3 md:px-5 md:pt-6">
       <header className="flex items-center justify-between gap-3">
         <h1 className={`${request ? "text-xl md:text-3xl" : "text-3xl md:text-5xl"} font-bold`}>Automatia</h1>
       </header>
-      {!request && <p className="mt-2 max-w-xl text-muted">Say what should happen. I'll find a workflow you can import into n8n.</p>}
+      {!request && <p className="mt-2 max-w-xl text-muted">Say what should happen. I'll build a workflow you can import into n8n.</p>}
       <div data-automatia-thread className="automatia-thread mt-4 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pb-3" aria-live="polite">
         {request && <p className="ml-auto max-w-[min(85%,36rem)] rounded-3xl rounded-br-md bg-ink px-4 py-2.5 text-sm font-medium text-ground">{request}</p>}
         {(busy && !reply) || (reply && shown === 0) ? (
@@ -129,37 +132,56 @@ export function TemplateChat() {
           </p>
         )}
         {card && !talking && !chosen && (
-          <article data-template-card className="chat-card-in max-w-xl rounded-3xl bg-panel p-4 ring-1 ring-line">
-            <p className="text-sm leading-relaxed">{card.summary}</p>
+          <article data-workflow-card className="chat-card-in max-w-xl rounded-3xl bg-panel p-4 ring-1 ring-line">
             {card.apps.length > 0 && (
-              <div className="mt-3 flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-2">
                 {card.apps.map((app) => (
-                  <span key={app} className="inline-flex min-h-11 items-center gap-2 rounded-2xl bg-ground px-3 text-sm font-semibold">
-                    <span className="grid size-7 place-items-center rounded-lg bg-white text-xs font-bold">{app.charAt(0)}</span>
+                  <span key={app} className="inline-flex min-h-11 items-center gap-2 rounded-2xl bg-gold-soft px-3 text-sm font-semibold">
+                    <span className="grid size-7 place-items-center rounded-lg bg-yellow text-xs font-bold">{app.charAt(0)}</span>
                     {app}
                   </span>
                 ))}
               </div>
             )}
-            <p className="mt-4 text-sm font-semibold">What it'll do</p>
-            <ul className="mt-1 list-disc space-y-1 pl-5 text-sm">
-              {card.steps.slice(0, 5).map((step) => <li key={step}>{step}</li>)}
-            </ul>
-            <a className="mt-3 inline-flex text-sm font-semibold text-accent-dark" href={card.source} target="_blank" rel="noreferrer">Community template</a>
+            <div className="mt-4 rounded-2xl bg-mint-soft p-3">
+              <p className="text-sm font-semibold">What it'll do</p>
+              {editing ? (
+                <div data-step-editor className="mt-2 flex flex-col gap-2">
+                  {edits.map((step, index) => (
+                    <div key={`${step}-${index}`} className="flex gap-2">
+                      <input value={step} onChange={(event) => setEdits((current) => current.map((item, itemIndex) => itemIndex === index ? event.target.value : item))} className="min-h-11 w-full rounded-2xl border border-line bg-panel px-3 text-sm" aria-label={`Step ${index + 1}`} />
+                      <button type="button" className="btn-ghost" onClick={() => setEdits((current) => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>
+                    </div>
+                  ))}
+                  <div className="flex gap-2">
+                    <input value={addition} onChange={(event) => setAddition(event.target.value)} placeholder="Add a step" className="min-h-11 w-full rounded-2xl border border-line bg-panel px-3 text-sm" aria-label="Add a step" />
+                    <button type="button" className="btn-ghost" onClick={() => { if (!addition.trim()) return; setEdits((current) => [...current, addition.trim()]); setAddition(""); }}>Add</button>
+                  </div>
+                </div>
+              ) : (
+                <ul className="mt-1 list-disc space-y-1 pl-5 text-sm">
+                  {card.steps.map((step) => <li key={step}>{step}</li>)}
+                </ul>
+              )}
+            </div>
             <div className="mt-4 flex flex-wrap gap-2">
-              <button type="button" className="btn-ghost" disabled={index >= cards.length - 1} onClick={() => setIndex((current) => Math.min(cards.length - 1, current + 1))}>Change</button>
-              <button type="button" className="btn-ink" onClick={() => setChosen(card)}>Use this</button>
+              {editing ? (
+                <button type="button" className="btn-ink" onClick={() => void ask(request, edits.map((step) => step.trim()).filter(Boolean))}>Update</button>
+              ) : (
+                <button type="button" className="btn-ghost" onClick={() => { setEdits(card.steps); setEditing(true); }}>Change</button>
+              )}
+              {!editing && <button type="button" className="btn-ink" onClick={() => setChosen(card)}>Use this</button>}
             </div>
           </article>
         )}
         {chosen && (
-          <article data-template-ready className="chat-card-in max-w-xl rounded-3xl bg-panel p-4 ring-1 ring-line">
+          <article data-workflow-ready className="chat-card-in max-w-xl rounded-3xl bg-panel p-4 ring-1 ring-line">
             <p className="text-sm font-semibold">Your workflow is ready.</p>
             <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
               {instructions.map((line) => <li key={line}>{line}</li>)}
             </ul>
             <div className="mt-4 flex flex-wrap gap-2">
-              <button type="button" className="btn-ink" onClick={() => download(chosen)}>Download template</button>
+              <button type="button" className="btn-ink" onClick={() => download(chosen)}>Download .json</button>
               <button type="button" className="btn-ghost" onClick={() => void copy(chosen)}>{copied ? "Copied" : "Copy JSON"}</button>
               {configured && <button type="button" className="btn-ghost" onClick={() => setConfirmCreate(true)}>Create in my n8n</button>}
             </div>
@@ -172,7 +194,7 @@ export function TemplateChat() {
                 </div>
               </div>
             )}
-            {created && <p className="mt-3 text-sm font-semibold">Created “{created}” in n8n.</p>}
+            {created && <p className="mt-3 text-sm font-semibold">Created “{created}”.</p>}
           </article>
         )}
         {error && (
