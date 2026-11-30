@@ -1,6 +1,7 @@
 import { connection } from "next/server";
 import { appsSearchPath, publicPlannerError, upstreamCall } from "@/lib/automatia";
 import { adjustPlannedTools, catalogFromRaw, type CatalogTool } from "@/lib/automatia-live";
+import { localEmbedder, serviceEmbedder, weaveUtilityPlan } from "@/lib/automatia-utilities";
 
 export const maxDuration = 300;
 
@@ -100,7 +101,10 @@ async function retarget(data: unknown, request: string): Promise<unknown> {
   await Promise.all(toolkits.map(async (toolkit) => {
     catalogs[toolkit] = await toolkitCatalog(toolkit);
   }));
-  return adjustPlannedTools(data, request, catalogs);
+  const adjusted = adjustPlannedTools(data, request, catalogs);
+  const toolsUrl = process.env.AUTOMATIA_TOOLS_URL?.trim();
+  const embedder = toolsUrl ? await serviceEmbedder(toolsUrl).catch(() => localEmbedder) : localEmbedder;
+  return weaveUtilityPlan(adjusted, request, catalogs, embedder);
 }
 
 async function toolkitCatalog(toolkit: string): Promise<CatalogTool[]> {

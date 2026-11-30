@@ -6,6 +6,7 @@ import { classifyEffect } from "@/assistant/policy";
 import { tokens } from "@/assistant/util";
 import type { Plan } from "@/lib/automatia";
 import { toolkitComposioSlug } from "@/lib/toolkits";
+import { contentLanded, isUtilityTool, passageSent, utilitySpeech } from "@/lib/automatia-utilities";
 
 export const AUTOMATIA_RUNS_PER_HOUR = 8;
 const ARG_BUDGET = 20_000;
@@ -17,8 +18,9 @@ const NAME_KEYS = ["name", "title", "display_name", "displayname", "full_name", 
 const CONTENT_FIELD = /(message|body|subject|text|title|description|notes|note|query|prompt|content|markdown|comment|caption|summary|address)/i;
 const IDENTITY_FIELD = /(^|_)(id|ids|spreadsheet|sheet|channel|project|list|repo|repository|calendar|board|folder|database|workspace|page|notebook|base|table|mailbox|drive|pipeline|playlist|owner|parent|assignee)s?$/i;
 const READ_TOOL = /(^|_)(LIST|GET|SEARCH|FETCH|FIND|QUERY)(_|$)/;
-const TOKEN = /\{\{\s*(trigger|s\d+)\.([A-Za-z0-9_.]+)\s*\}\}|\{(trigger|s\d+)\.([A-Za-z0-9_.]+)\}/g;
-const EXACT = /^\{\{\s*(trigger|s\d+)\.([A-Za-z0-9_.]+)\s*\}\}$|^\{(trigger|s\d+)\.([A-Za-z0-9_.]+)\}$/;
+const STEP_ID = "trigger|[A-Za-z][A-Za-z0-9]*";
+const TOKEN = new RegExp(`\\{\\{\\s*(${STEP_ID})\\.([A-Za-z0-9_.]+)\\s*\\}\\}|\\{(${STEP_ID})\\.([A-Za-z0-9_.]+)\\}`, "g");
+const EXACT = new RegExp(`^\\{\\{\\s*(${STEP_ID})\\.([A-Za-z0-9_.]+)\\s*\\}\\}$|^\\{(${STEP_ID})\\.([A-Za-z0-9_.]+)\\}$`);
 
 export type ListedTool = {
   slug: string;
@@ -295,7 +297,7 @@ export function extractOptions(data: unknown): { id: string; label: string }[] {
 }
 
 export function isBinding(value: string): boolean {
-  return /^\{\{?\s*(?:trigger|s\d+)\./.test(value.trim());
+  return /^\{\{?\s*(?:trigger|[A-Za-z][A-Za-z0-9]*)\./.test(value.trim());
 }
 
 /** A short name like "general" or "#general" still needs a real id. Long provider ids pass. */
@@ -823,6 +825,7 @@ function findLink(node: unknown, depth: number): string | null {
 }
 
 export function resultCopy(step: Pick<LiveStep, "appName" | "title" | "tool" | "kind">, data: unknown, target = ""): { text: string; items: ResultItem[]; link: string | null } {
+  if (step.tool && isUtilityTool(step.tool)) return { text: step.title?.trim() || utilitySpeech(step.tool).done, items: [], link: null };
   const items = presentItems(data);
   const link = resultLink(data);
   const app = step.appName || "that app";
@@ -942,11 +945,41 @@ export function lookupOutput(outputs: Record<string, unknown>, step: string, pat
   if (root === undefined || !path) return undefined;
   const direct = dig(root, path);
   if (direct !== undefined) return direct;
-  if (isRecord(root) && "data" in root) return dig(root.data, path);
-  return undefined;
+  if (isRecord(root) && "data" in root) {
+    const nested = dig(root.data, path);
+    if (nested !== undefined) return nested;
+  }
+  const name = path.split(".").pop()?.toLowerCase() ?? "";
+  return name ? findNamed(root, name) : undefined;
+}
+
+function findNamed(node: unknown, name: string): unknown {
+  const found: string[] = [];
+  walk(node, 0);
+  if (found.length === 0) return undefined;
+  return found.length === 1 ? found[0] : found.join("\n");
+
+  function walk(current: unknown, depth: number) {
+    if (depth > 6 || found.length >= 20) return;
+    if (Array.isArray(current)) {
+      for (const item of current) walk(item, depth + 1);
+      return;
+    }
+    if (!isRecord(current)) return;
+    for (const [key, value] of Object.entries(current)) {
+      if (key.toLowerCase() === name) {
+        if (typeof value === "string" && value.trim()) found.push(value.trim());
+        else if (Array.isArray(value)) {
+          for (const item of value) if (typeof item === "string" && item.trim()) found.push(item.trim());
+        }
+      }
+      walk(value, depth + 1);
+    }
+  }
 }
 
 export function runningLine(step: Pick<LiveStep, "kind" | "appName" | "tool">): string {
+  if (step.tool && isUtilityTool(step.tool)) return utilitySpeech(step.tool).running;
   const app = step.appName || "that app";
   if (step.kind === "trigger") return `Checking ${app} for the latest match…`;
   if (step.tool && classifyEffect(step.tool) === "read") return `Reading from ${app}…`;
@@ -1071,7 +1104,17 @@ export async function runLiveSteps(
       emit({ type: "step", step_id: step.id, status: "failed", text: explained.text, items: [], link: null, field: explained.field });
       return;
     }
-    const data = !dated && window ? filterSince(result.data, window.start) : result.data;
+    let data = !dated && window ? filterSince(result.data, window.start) : result.data;
+    const sent = passageSent(args);
+    if (sent.length >= 12 && !contentLanded(sent, data)) {
+      emit({ type: "step", step_id: step.id, status: "running", text: "That came back empty. Trying again…", items: [], link: null, field: null });
+      const again = await execute(step.tool, args);
+      if (!again.ok || !contentLanded(sent, again.data)) {
+        emit({ type: "step", step_id: step.id, status: "failed", text: "That came back empty. Nothing was saved.", items: [], link: null, field: null });
+        return;
+      }
+      data = again.data;
+    }
     outputs[step.id] = data ?? {};
     if (step.kind === "trigger") outputs.trigger = data ?? {};
     const shown = resultCopy(step, data);
@@ -1221,7 +1264,8 @@ function isSatisfied(field: string, value: unknown): boolean {
 }
 
 function describeStep(step: { appName: string; title: string; tool?: string | null; values: { field: string; display: string }[] }): string {
-  const content = step.values.find((item) => CONTENT_FIELD.test(item.field) && item.display.trim())?.display.trim();
+  const content = step.values.find((item) => CONTENT_FIELD.test(item.field) && item.display.trim() && !item.display.includes("{{"))?.display.trim();
+  if (/^I'll /i.test(step.title)) return step.title.replace(/\.$/, "");
   const target = step.values.find((item) => isIdField(item.field) && item.display.trim())?.display.trim();
   const read = step.tool ? classifyEffect(step.tool) === "read" : false;
   if (content && target) return `send "${clip(content, 80)}" to ${target} in ${step.appName}`;

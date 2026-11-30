@@ -1,4 +1,5 @@
 import { allowAnotherRun, catalogFromRaw, chooseAppendTool, chooseListTool, chooseProducer, describeTool, extractOptions, logAutomatia, normalizeListedTool, parseLiveRun, producerArgs, producerServesRequest, publicRunError, rememberedRuns, rememberRun, runLiveSteps, slugBag, type CatalogTool, type ListedTool, type RunEvent } from "@/lib/automatia-live";
+import { isUtilityTool, localEmbedder, runUtilityTool, serviceEmbedder, serviceUtility } from "@/lib/automatia-utilities";
 import { connectionSnapshot } from "@/lib/connection-status";
 import { createComposioProvider } from "@/lib/composio-provider";
 import { getSession } from "@/lib/session";
@@ -32,7 +33,10 @@ export async function POST(request: Request) {
       const emit = (event: RunEvent) => controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
       try {
         const requestText = body && typeof body === "object" && typeof (body as { request?: unknown }).request === "string" ? (body as { request: string }).request.slice(0, 400) : "";
+        const toolsUrl = process.env.AUTOMATIA_TOOLS_URL?.trim();
+        const embedder = toolsUrl ? await serviceEmbedder(toolsUrl).catch(() => localEmbedder) : localEmbedder;
         await runLiveSteps(parsed.steps, async (tool, args) => {
+          if (isUtilityTool(tool)) return runUtilityTool(tool, args, { embedder, remote: toolsUrl ? (slug, input) => serviceUtility(toolsUrl, slug, input) : undefined });
           try {
             const outcome = await provider.call(userId, tool, args);
             if (!outcome.ok || outcome.error) {
