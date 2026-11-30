@@ -4,9 +4,16 @@ import { env, pipeline, type FeatureExtractionPipeline } from "@huggingface/tran
 export const EMBED_MODEL = "Xenova/all-MiniLM-L6-v2";
 
 let extractor: FeatureExtractionPipeline | null = null;
+let chain: Promise<unknown> = Promise.resolve();
 
-/** Mean-pooled MiniLM vectors, on CPU. The same model embeds the corpus and each request. */
-export async function embedTexts(texts: string[]): Promise<number[][]> {
+/** Mean-pooled MiniLM vectors, on CPU. One run at a time, so two requests cannot share the model. */
+export function embedTexts(texts: string[]): Promise<number[][]> {
+  const run = chain.then(() => embedNow(texts));
+  chain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function embedNow(texts: string[]): Promise<number[][]> {
   if (!extractor) {
     // The model ships with the app. A serverless disk cannot download it on the first request.
     env.localModelPath = process.env.MINILM_DIR || path.join(process.cwd(), "models/minilm");

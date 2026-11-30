@@ -1,4 +1,4 @@
-import { validateWorkflow, type WorkflowFile } from "@/lib/n8n-templates";
+import { validateWorkflow, type WorkflowFile } from "@/lib/n8n-workflow";
 
 export const maxDuration = 30;
 
