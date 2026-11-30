@@ -416,6 +416,7 @@ export type ChatContext = {
   needs?: ChoiceNeed[];
   runBlock?: string;
   showRun?: boolean;
+  streaming?: boolean;
 };
 
 export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean }[]; picked?: string };

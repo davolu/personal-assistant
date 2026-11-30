@@ -37,9 +37,14 @@ export function requestNouns(request: string, appNames: string[] = []): string[]
 export function spokenAction(request: string, appName: string, read: boolean, appNames: string[] = []): { by: string; next: string } {
   const nouns = requestNouns(request, appNames.length ? appNames : [appName]);
   const object = nouns[0] || "that";
-  const place = appName.trim() || "place";
+  const place = singularName(appName.trim() || "place");
   if (read) return { by: `grabbing your ${object}`, next: `grab your ${object}` };
   return { by: `putting the ${object} in a new ${place}`, next: `put the ${object} in a new ${place}` };
+}
+
+/** "Google Docs" reads as "Google Doc". A name that does not end in a plural s is left alone. */
+export function singularName(name: string): string {
+  return name.replace(/([^s\s])s$/i, "$1");
 }
 
 export function capabilityLine(step: GuideStep, request = ""): string {
@@ -147,20 +152,57 @@ export function initialPace(reply: string, steps: ChoiceNeed[]): PaceState {
   return { reply, shown: 0, steps, visible: 0, summary: false };
 }
 
-/** Reveal the reply in chunks, then one step. Run waits until summary. */
-export function tickPace(state: PaceState, chunk = 48): PaceState {
+/** One word, including the space before it, so the reply grows the way a person types. */
+export function nextTokenEnd(text: string, shown: number): number {
+  if (shown >= text.length) return text.length;
+  const match = text.slice(shown).match(/^\s*\S+/);
+  return Math.min(text.length, shown + (match?.[0].length || 1));
+}
+
+/** Reveal the reply one word at a time, then one step. A reduced-motion pass shows the whole reply. */
+export function tickPace(state: PaceState, chunk?: number | { reducedMotion?: boolean }): PaceState {
+  const reduced = typeof chunk === "object" && chunk.reducedMotion === true;
+  if (reduced) {
+    return { ...state, shown: state.reply.length, visible: state.steps.length > 0 ? Math.max(state.visible, 1) : state.visible };
+  }
   if (state.shown < state.reply.length) {
-    const shown = Math.min(state.reply.length, state.shown + chunk);
+    const size = typeof chunk === "number" ? chunk : undefined;
+    const shown = size ? Math.min(state.reply.length, state.shown + size) : nextTokenEnd(state.reply, state.shown);
     const finished = shown >= state.reply.length;
     return { ...state, shown, visible: finished && state.steps.length > 0 ? Math.max(state.visible, 1) : state.visible };
   }
   return state;
 }
 
+export function noteConnection(state: PaceState, linked: { slug: string; name: string }[]): PaceState {
+  const matches = (app: { slug: string; name: string }) => linked.some((item) => sameLabel(item.slug, app.slug) || sameLabel(item.name, app.name) || sameLabel(item.name, app.slug) || sameLabel(item.slug, app.name));
+  let changed = false;
+  const steps = state.steps.map((step) => ({
+    ...step,
+    apps: step.apps.map((app) => {
+      if (app.connected || !matches(app)) return app;
+      changed = true;
+      return { ...app, connected: true };
+    }),
+  }));
+  let next: PaceState = changed ? { ...state, steps } : state;
+  while (!next.summary && next.visible >= 1 && next.shown >= next.reply.length) {
+    const current = next.steps[next.visible - 1];
+    if (!current || current.picked || !current.apps.some((app) => app.connected)) break;
+    next = settlePace(next, current.id);
+  }
+  return next;
+}
+
+function sameLabel(left: string, right: string): boolean {
+  const squash = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return Boolean(squash(left) && squash(left) === squash(right));
+}
+
 export function settlePace(state: PaceState, id: string): PaceState {
   const index = state.steps.findIndex((step) => step.id === id);
   if (index < 0 || index !== state.visible - 1) return state;
-  const steps = state.steps.map((step) => (step.id === id ? { ...step, picked: step.picked || step.apps[0]?.slug || "chosen" } : step));
+  const steps = state.steps.map((step) => (step.id === id ? { ...step, picked: step.picked || step.apps.find((app) => app.connected)?.slug || step.apps[0]?.slug || "chosen" } : step));
   const last = index >= steps.length - 1;
   return { ...state, steps, visible: last ? steps.length : state.visible + 1, summary: last };
 }
@@ -178,7 +220,7 @@ export function applyPace(entries: { id: string; type: string; text?: string; ne
         const bridgeId = `bridge-${step.id}`;
         if (!next.some((entry) => entry.id === bridgeId)) {
           const ready = previous?.apps[0]?.name || "That";
-          next = [...next, { id: bridgeId, type: "assistant", text: `${ready} is ready. Next up, ${step.text}.` }];
+          next = [...next, { id: bridgeId, type: "assistant", text: `${ready}'s already connected ✓. Next up, ${step.text}.` }];
         }
       }
       next = [...next, { id: choiceId, type: "choices", needs: [step] }];

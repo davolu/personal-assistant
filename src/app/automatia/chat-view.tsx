@@ -192,7 +192,7 @@ export function ChatView({
           if (frame.type === "assistant") {
             return (
               <div key={`assistant-${index}`} className={`flex flex-col gap-2 ${BUBBLE}`}>
-                <Speech text={frame.text} />
+                <Speech text={frame.text} caret={Boolean(context?.streaming) && index === frames.findIndex((item) => item.type === "assistant")} />
                 {index === frames.findIndex((item) => item.type === "assistant") && plan && plan.steps.length > 0 && (
                   <button type="button" className="self-start text-sm font-semibold text-accent-dark" onClick={() => setOpenStep(plan.steps[0]?.id || null)}>
                     Details
@@ -575,8 +575,13 @@ function EmptyState({ onExample }: { onExample: () => void }) {
   );
 }
 
-function Speech({ text }: { text: string }) {
-  return <p className={`chat-rise rounded-3xl rounded-bl-md bg-panel px-4 py-3 text-sm font-medium leading-relaxed shadow-[var(--shadow-card)] ring-1 ring-line ${BUBBLE}`}>{text}</p>;
+function Speech({ text, caret }: { text: string; caret?: boolean }) {
+  return (
+    <p className={`chat-rise rounded-3xl rounded-bl-md bg-panel px-4 py-3 text-sm font-medium leading-relaxed shadow-[var(--shadow-card)] ring-1 ring-line ${BUBBLE}`}>
+      {text}
+      {caret ? <span className="typing-caret" aria-hidden="true" /> : null}
+    </p>
+  );
 }
 
 function ConnectBubble({
@@ -912,9 +917,9 @@ function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullabl
           <p className="text-sm font-semibold">{need.text}</p>
           <div className="mt-2 flex flex-wrap gap-2">
             {need.apps.map((app) => {
-              const chosen = need.picked === app.slug;
+              const chosen = need.picked === app.slug || app.connected === true;
               return (
-                <button key={app.slug} type="button" aria-pressed={chosen} data-choice={app.slug} className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${chosen ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled || Boolean(need.picked && !chosen)} onClick={() => {
+                <button key={app.slug} type="button" aria-pressed={chosen} data-choice={app.slug} className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${chosen ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled || chosen} onClick={() => {
                   if (app.signedOut && !app.connected) {
                     const next = planConnect({ signedOut: true, status: 401, slug: app.slug }).signIn;
                     if (next) window.location.assign(next);
@@ -924,7 +929,7 @@ function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullabl
                   else onConnect({ slug: app.slug, name: app.name, logo: null });
                 }}>
                   {app.name}
-                  {chosen || app.connected ? " ✓" : app.signedOut ? " · Sign in" : " · Connect"}
+                  {app.connected ? " ✓ Connected" : chosen ? " ✓" : app.signedOut ? " · Sign in" : " · Connect"}
                 </button>
               );
             })}

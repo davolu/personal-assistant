@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { applyPace, choiceNeedsFromPlan, friendlyReply, initialPace, planNeeds, runBlock, sensitiveLine, settlePace, tickPace, type PaceState } from "@/lib/automatia-guide";
+import { applyPace, choiceNeedsFromPlan, friendlyReply, initialPace, noteConnection, planNeeds, runBlock, sensitiveLine, settlePace, tickPace, type PaceState } from "@/lib/automatia-guide";
 import { planConnect } from "@/lib/connect-flow";
 import { connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
@@ -51,6 +51,8 @@ export function AutomatiaClient() {
   const [connections, setConnections] = useState<AppConnection[] | null>(null);
   const [returnedApp, setReturnedApp] = useState("");
   const requestRef = useRef("");
+  const stageRef = useRef(stage);
+  stageRef.current = stage;
   const generation = useRef(0);
   const seq = useRef(0);
   const pendingRef = useRef(false);
@@ -142,6 +144,8 @@ export function AutomatiaClient() {
     setSwapFor(null);
     setSwapBusy(false);
     setStage("ready");
+    setPace(null);
+    setShowRun(false);
     setNeeds([]);
     setFills([]);
     setGap(null);
@@ -552,11 +556,14 @@ export function AutomatiaClient() {
   }
 
   useEffect(() => {
-    const name = new URLSearchParams(window.location.search).get("connected")?.replace(/[\u0000-\u001f]+/g, " ").trim().slice(0, 80) ?? "";
+    const params = new URLSearchParams(window.location.search);
+    const clean = (value: string | null) => value?.replace(/[\u0000-\u001f]+/g, " ").trim().slice(0, 80) ?? "";
+    const name = clean(params.get("connected")) || clean(params.get("connect"));
     if (!name) return;
-    setReturnedApp(name);
+    if (params.get("connected")) setReturnedApp(name);
     const url = new URL(window.location.href);
     url.searchParams.delete("connected");
+    url.searchParams.delete("connect");
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   }, []);
 
@@ -575,6 +582,9 @@ export function AutomatiaClient() {
       setLog(saved.log);
       requestRef.current = typeof saved.request === "string" ? saved.request : "";
       setPhase({ name: "ready", plan: restored, request: requestRef.current, editing: false, notice: "" });
+      const stillChoosing = planNeeds(restored).length > 0 && !saved.log.some((entry) => entry.id === "summary");
+      if (stillChoosing) setStage("choose");
+      if (saved.log.some((entry) => entry.id === "summary")) setShowRun(true);
     } catch {
       window.sessionStorage.removeItem(SAVED_CHAT);
     }
@@ -622,13 +632,18 @@ export function AutomatiaClient() {
     };
     load();
     const onFocus = () => load();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") load();
+    };
     window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
     const timer = window.setInterval(() => {
-      if (pendingRef.current) load();
+      if (pendingRef.current || stageRef.current === "choose") load();
     }, 3000);
     return () => {
       stop = true;
       window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
       window.clearInterval(timer);
     };
   }, [plan]);
@@ -734,7 +749,14 @@ export function AutomatiaClient() {
             ...current,
             steps: current.steps.map((step) => {
               const found = next.find((item) => item.id === step.id);
-              return found && found.apps.length > 0 ? { ...step, apps: found.apps } : step;
+              if (!found || found.apps.length === 0) return step;
+              return {
+                ...step,
+                apps: found.apps.map((app) => ({
+                  ...app,
+                  connected: app.connected || step.apps.some((previous) => (previous.slug === app.slug || previous.name === app.name) && previous.connected === true),
+                })),
+              };
             }),
           };
         });
@@ -759,14 +781,27 @@ export function AutomatiaClient() {
   useEffect(() => {
     if (stage !== "choose" || !plan || pace) return;
     const signedOut = (connections ?? []).some((item) => item.status === "signedout");
-    setPace(initialPace(friendlyReply({ request: plan.request, steps: plan.steps }), choiceNeedsFromPlan(plan, signedOut)));
-  }, [stage, plan, pace, connections]);
+    const base = initialPace(friendlyReply({ request: plan.request, steps: plan.steps }), choiceNeedsFromPlan(plan, signedOut));
+    const alreadySpoken = log.some((entry) => entry.id === "opening" || (entry.type === "assistant" && (entry.text?.length ?? 0) > 0));
+    setPace(alreadySpoken ? { ...base, shown: base.reply.length, visible: base.steps.length > 0 ? 1 : 0 } : base);
+  }, [stage, plan, pace, connections, log]);
 
   useEffect(() => {
     if (!pace || pace.shown >= pace.reply.length) return;
-    const timer = window.setTimeout(() => setPace((current) => (current ? tickPace(current) : current)), 40);
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const timer = window.setTimeout(() => setPace((current) => (current ? tickPace(current, { reducedMotion: reduced }) : current)), reduced ? 0 : 70);
     return () => window.clearTimeout(timer);
   }, [pace]);
+
+  useEffect(() => {
+    if (!pace) return;
+    const marks = [
+      ...(connections ?? []).filter((item) => item.status === "connected").map((item) => ({ slug: item.slug, name: item.name })),
+      ...(returnedApp ? [{ slug: returnedApp, name: returnedApp }] : []),
+    ];
+    if (marks.length === 0) return;
+    setPace((current) => (current ? noteConnection(current, marks) : current));
+  }, [connectedKey, returnedApp, pace, connections]);
 
   useEffect(() => {
     if (!pace) return;
@@ -897,6 +932,7 @@ export function AutomatiaClient() {
     fix,
     needs,
     showRun,
+    streaming: Boolean(pace && pace.shown < pace.reply.length),
     runBlock: plan ? runBlock(plan.steps.map((step) => ({ ...step, missing: step.missing.filter((field) => !fills.some((fill) => fill.stepId === step.id && fill.field === field)) }))) : "",
   };
 

@@ -77,6 +77,24 @@ samp {
   background: #ffe58a;
 }
 
+.typing-caret {
+  display: inline-block;
+  width: 0.45em;
+  height: 1em;
+  margin-left: 1px;
+  vertical-align: text-bottom;
+  background: currentColor;
+  animation: typing-blink 1s steps(1) infinite;
+}
+
+@keyframes typing-blink {
+  50% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .typing-caret { animation: none; display: none; }
+}
+
 .glass {
   background: rgba(243, 241, 234, 0.78);
   border-color: rgba(26, 25, 22, 0.08);
