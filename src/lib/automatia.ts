@@ -408,11 +408,13 @@ export type ChatContext = {
   connections?: AppConnection[];
   approving?: boolean;
   stepRunning?: boolean;
-  /** ready shows the old confirmation path only when unset. gaps, confirm, run, done, and fix hide it. */
-  stage?: "ready" | "gaps" | "confirm" | "run" | "done" | "fix";
+  /** ready shows the old confirmation path only when unset. gaps, confirm, run, done, fix, and choose hide it. */
+  stage?: "ready" | "choose" | "gaps" | "confirm" | "run" | "done" | "fix";
   confirmText?: string;
   gap?: FieldAsk | null;
   fix?: FieldAsk | null;
+  needs?: { id: string; text: string; apps: { slug: string; name: string; connected?: boolean }[]; picked?: string }[];
+  runBlock?: string;
 };
 
 export type PlanApp = { slug: string; name: string; logo: string | null };
@@ -979,6 +981,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
       continue;
     }
     if (entry.type === "question") {
+      if (context?.stage === "choose") continue;
       const locked = entry.state === "answered" || entry.id !== lastOpenId;
       if (locked) continue;
       if (waitingToConnect && plan) continue;
@@ -994,7 +997,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
   }
   if (plan && !placed && !hasAssistant && !waitingToConnect) frames.push({ type: "assistant", text: plan.steps.length > 0 ? assistantOpening(plan) : blockedMessage(plan) });
   const cancelled = plan?.status === "cancelled";
-  const holdCard = context?.stage === "gaps" || context?.stage === "confirm" || context?.stage === "run" || context?.stage === "done" || context?.stage === "fix";
+  const holdCard = context?.stage === "choose" || context?.stage === "gaps" || context?.stage === "confirm" || context?.stage === "run" || context?.stage === "done" || context?.stage === "fix";
   const gate = plan && !active && !cancelled && !blocksSteps(plan) ? connectFrameForRun(plan, context?.connections) : null;
   const alreadyConnectedPrompt = frames.some((frame) => frame.type === "connect");
   const showGate = Boolean(gate) && !alreadyConnectedPrompt && context?.stage !== "run" && context?.stage !== "done" && context?.stage !== "fix";

@@ -138,6 +138,14 @@ export function catalogFromRaw(raw: unknown): CatalogTool | null {
 }
 
 /** Prefer a tool the request can actually run. An unmet required id counts against the current one. */
+export function bestCatalogTool(request: string, tools: CatalogTool[]): CatalogTool | null {
+  const ranked = tools
+    .map((tool) => ({ tool, unmet: unmetIds(tool).length, score: toolScore(request, tool) }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => a.unmet - b.unmet || b.score - a.score || a.tool.slug.localeCompare(b.tool.slug));
+  return ranked[0]?.tool ?? null;
+}
+
 export function preferTool(request: string, tools: CatalogTool[], current: string): CatalogTool | null {
   const now = tools.find((tool) => tool.slug === current);
   if (!now) return null;
@@ -462,7 +470,10 @@ export function prepareStepArgs(step: Pick<LiveStep, "tool" | "title" | "text" |
   const resolved = resolveBindings(step.args, outputs);
   if (!isRecord(resolved)) return null;
   const args: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(resolved)) args[key] = coerceArg(key, value);
+  for (const [key, value] of Object.entries(resolved)) {
+    if (typeof value === "string" && request && value.trim() === request.trim() && !CONTENT_FIELD.test(key)) continue;
+    args[key] = coerceArg(key, value);
+  }
   if (wantsSubjectQuery(request, step)) applySubjectQuery(args, request);
   if (isCreate(step)) nameCreated(args, request, step.tool ?? "");
   const created = createdResource(outputs);
@@ -532,7 +543,7 @@ export function selfIdentity(data: unknown): { id: string; label: string }[] {
   }
 }
 
-export function describeTool(raw: unknown): { required: string[]; dateFields: string[]; contentFields: string[]; selfDefaults: Record<string, string> } {
+export function describeTool(raw: unknown): { required: string[]; dateFields: string[]; contentFields: string[]; selfDefaults: Record<string, string>; types: Record<string, string> } {
   const props = inputProperties(raw);
   const fn = isRecord(raw) && isRecord((raw as { function?: unknown }).function) ? ((raw as { function: Record<string, unknown> }).function) : null;
   const input = isRecord(raw) ? (raw as { input_parameters?: unknown; inputParameters?: unknown }).input_parameters ?? (raw as { inputParameters?: unknown }).inputParameters ?? fn?.parameters : null;
@@ -550,7 +561,24 @@ export function describeTool(raw: unknown): { required: string[]; dateFields: st
     dateFields: Object.keys(props).filter((name) => /date|time|after|since|published/i.test(name)),
     contentFields,
     selfDefaults,
+    types: Object.fromEntries(Object.entries(props).flatMap(([name, value]) => {
+      const kind = isRecord(value) && typeof value.type === "string" ? value.type : "";
+      return kind ? [[name, kind]] : [];
+    })),
   };
+}
+
+export function coerceTyped(value: unknown, kind: string): unknown {
+  if (kind === "boolean") {
+    if (value === true || value === "true") return true;
+    if (value === false || value === "false") return false;
+  }
+  if (kind === "number" || kind === "integer") {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string" && value.trim() && !Number.isNaN(Number(value))) return Number(value);
+  }
+  if (kind === "array" && typeof value === "string") return value.split(",").map((item) => item.trim()).filter(Boolean);
+  return value;
 }
 
 export function inputProperties(raw: unknown): Record<string, unknown> {
@@ -798,7 +826,8 @@ export function resultCopy(step: Pick<LiveStep, "appName" | "title" | "tool" | "
   if (step.tool && classifyEffect(step.tool) === "read") {
     if (items.length > 0) return { text: items.length === 1 ? `Here's the latest from ${app}.` : `Here's the latest from ${app}.`, items, link };
     const count = countOf(data);
-    return { text: typeof count === "number" ? `I found ${count} in ${app}.` : `Done checking ${app}.`, items, link };
+    if (typeof count === "number") return { text: count > 0 ? `I found ${count} in ${app}.` : `Nothing came back from ${app}.`, items, link };
+    return { text: `I couldn't confirm that ${app} returned anything.`, items, link };
   }
   if (isRowWrite(step)) {
     const count = confirmedRowCount(data);
@@ -812,7 +841,8 @@ export function resultCopy(step: Pick<LiveStep, "appName" | "title" | "tool" | "
   }
   if (link || target) return { text: `Posted${where || ""}${where ? "" : ` in ${app}`}.`, items: [], link };
   const named = nameOf(data);
-  return { text: named ? `${named}.` : `Done in ${app}.`, items, link };
+  if (named || link) return { text: named ? `${named}.` : `Finished in ${app}.`, items, link };
+  return { text: `I couldn't confirm that finished in ${app}.`, items, link };
 }
 
 export function explainFailure(error: unknown, step: { appName: string; args: Record<string, unknown>; tool?: string | null; title?: string }): { text: string; field: string | null } {
@@ -952,7 +982,7 @@ export async function runLiveSteps(
     prior?: Record<string, unknown>;
     request?: string;
     followUp?: (args: Record<string, unknown>) => Promise<ToolOutcome>;
-    describe?: (tool: string) => Promise<{ required: string[]; dateFields: string[]; contentFields?: string[]; selfDefaults?: Record<string, string> } | null>;
+    describe?: (tool: string) => Promise<{ required: string[]; dateFields: string[]; contentFields?: string[]; selfDefaults?: Record<string, string>; types?: Record<string, string> } | null>;
     listIds?: (tool: string, field: string) => Promise<{ id: string; label: string }[]>;
     supply?: (step: LiveStep, field: string) => Promise<{ data: unknown; direct: boolean } | null>;
   },
@@ -981,6 +1011,9 @@ export async function runLiveSteps(
     const described = options?.describe ? await options.describe(step.tool) : null;
     for (const [key, value] of Object.entries(described?.selfDefaults ?? {})) {
       if (!text(args[key]).trim()) args[key] = value;
+    }
+    for (const [key, kind] of Object.entries(described?.types ?? {})) {
+      if (key in args) args[key] = coerceTyped(args[key], kind);
     }
     if (isCreate(step)) {
       const lines = recordLines(latestRecords(outputs));

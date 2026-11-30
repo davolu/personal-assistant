@@ -4,7 +4,8 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { assistantOpening, connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
+import { friendlyReply, planNeeds, runBlock, sensitiveLine } from "@/lib/automatia-guide";
+import { connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
 
 const EXAMPLE = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
@@ -41,6 +42,7 @@ export function AutomatiaClient() {
   const [gap, setGap] = useState<FieldAsk | null>(null);
   const [fix, setFix] = useState<FieldAsk | null>(null);
   const [confirmText, setConfirmText] = useState("");
+  const [needs, setNeeds] = useState<{ id: string; text: string; apps: { slug: string; name: string; connected?: boolean }[]; picked?: string }[]>([]);
   const outputsRef = useRef<Record<string, unknown>>({});
   const [stepRunning, setStepRunning] = useState(false);
   const [connections, setConnections] = useState<AppConnection[] | null>(null);
@@ -87,7 +89,7 @@ export function AutomatiaClient() {
 
   function withPlan(entries: ChatLogEntry[], next: Plan): ChatLogEntry[] {
     let updated = entries;
-    const opening = assistantOpening(next);
+    const opening = friendlyReply({ request: next.request, steps: next.steps });
     const answered = updated.some((entry) => entry.type === "question" && entry.state === "answered");
     const assistantIndex = updated.findIndex((entry) => entry.type === "assistant");
     if (opening && assistantIndex < 0) updated = [...updated, { id: nextId("assistant"), type: "assistant", text: opening }];
@@ -128,7 +130,8 @@ export function AutomatiaClient() {
     setFills([]);
     setGap(null);
     setFix(null);
-    setStage(activeQuestion(next) ? "ready" : "gaps");
+    setNeeds([]);
+    setStage(planNeeds(next).length ? "choose" : activeQuestion(next) ? "ready" : "gaps");
     const remembered = { ...next, request: next.request || requestText };
     setPhase({ name: "ready", plan: remembered, request: requestText, editing, notice });
     setLog((entries) => withPlan(entries, next));
@@ -142,6 +145,7 @@ export function AutomatiaClient() {
     setSwapFor(null);
     setSwapBusy(false);
     setStage("ready");
+    setNeeds([]);
     setFills([]);
     setGap(null);
     setFix(null);
@@ -701,6 +705,66 @@ export function AutomatiaClient() {
     .join(",");
 
   useEffect(() => {
+    if (stage !== "choose" || !plan) return;
+    const asked = planNeeds(plan);
+    if (!asked.length) {
+      setStage(activeQuestion(plan) ? "ready" : "gaps");
+      return;
+    }
+    let stop = false;
+    void fetch("/api/automatia/capabilities", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ needs: asked }) })
+      .then(async (response) => (response.ok ? response.json() : { needs: [] }))
+      .then((data: { needs?: { id?: string; text?: string; apps?: { slug?: string; name?: string; connected?: boolean }[] }[] }) => {
+        if (stop) return;
+        const next = (data.needs ?? []).flatMap((item) => {
+          if (!item.id || !item.text) return [];
+          const apps = (item.apps ?? []).flatMap((app) => (app.slug && app.name ? [{ slug: app.slug, name: app.name, connected: app.connected === true }] : []));
+          return [{ id: item.id, text: item.text, apps }];
+        });
+        setNeeds(next);
+        const choice = next.find((item) => item.apps.length >= 2);
+        if (choice) {
+          const connected = choice.apps.find((app) => app.connected)?.name;
+          setLog((entries) => entries.map((entry) => (entry.type === "assistant" ? { ...entry, text: friendlyReply({ request: plan.request, steps: plan.steps, choice: { need: choice.text, options: choice.apps.slice(0, 2).map((app) => app.name), connected } }) } : entry)));
+        }
+        if (next.every((item) => item.apps.length === 0)) setStage(activeQuestion(plan) ? "ready" : "gaps");
+      })
+      .catch(() => {
+        if (!stop) setStage(activeQuestion(plan) ? "ready" : "gaps");
+      });
+    return () => {
+      stop = true;
+    };
+  }, [stage, plan]);
+
+  async function pickNeed(id: string, slug: string, name: string) {
+    if (!slug) {
+      setNeeds((current) => current.map((item) => (item.id === id ? { ...item, picked: undefined } : item)));
+      return;
+    }
+    const next = needs.map((item) => (item.id === id ? { ...item, picked: slug } : item));
+    setNeeds(next);
+    if (!plan || next.some((item) => item.apps.length > 0 && !item.picked)) return;
+    let updated = plan;
+    for (const item of next) {
+      if (!item.picked) continue;
+      const step = updated.steps.find((entry) => entry.id === item.id);
+      if (!step?.tool || step.tool.split("_")[0]?.toLowerCase() === item.picked) {
+        updated = { ...updated, steps: updated.steps.map((entry) => (entry.id === item.id ? { ...entry, app: { slug: item.picked ?? entry.app?.slug ?? "", name } } : entry)) };
+        continue;
+      }
+      const response = await fetch("/api/automatia/capabilities", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ resolve: { toolkit: item.picked, text: `${plan.request ?? ""} ${item.text}` } }) });
+      const data = (await response.json().catch(() => null)) as { tool?: string; title?: string } | null;
+      updated = {
+        ...updated,
+        steps: updated.steps.map((entry) => (entry.id === item.id ? { ...entry, tool: data?.tool || entry.tool, title: data?.title || entry.title, app: { slug: item.picked ?? "", name } } : entry)),
+      };
+    }
+    setPhase({ name: "ready", plan: updated, request, editing: false, notice: "" });
+    setStage(activeQuestion(updated) ? "ready" : "gaps");
+  }
+
+  useEffect(() => {
     if (!plan || activeQuestion(plan) || stage !== "gaps") return;
     let stop = false;
     const steps = plan.steps.map((step) => ({ id: step.id, title: step.title, tool: step.tool, app: step.app, missing: step.missing, args: mergedArgs(step, fills) }));
@@ -732,13 +796,15 @@ export function AutomatiaClient() {
           return;
         }
         setGap(null);
-        setConfirmText(lineFor(plan, merged, request));
+        const sensitive = sensitiveLine(plan.steps.map((step) => ({ title: step.title, appName: step.app?.name })));
+        setConfirmText([lineFor(plan, merged, request), sensitive].filter(Boolean).join(" "));
         setStage("confirm");
       })
       .catch(() => {
         if (stop) return;
         setGap(null);
-        setConfirmText(lineFor(plan, fills, request));
+        const sensitive = sensitiveLine(plan.steps.map((step) => ({ title: step.title, appName: step.app?.name })));
+        setConfirmText([lineFor(plan, fills, request), sensitive].filter(Boolean).join(" "));
         setStage("confirm");
       });
     return () => {
@@ -778,7 +844,17 @@ export function AutomatiaClient() {
 
   const loadKind: LoadKind = phase.name === "loading" ? "plan" : waitKind ?? "update";
   const chatPlan = phase.name === "ready" ? phase.plan : null;
-  const context: ChatContext = { approving, stepRunning, connections: connections ?? undefined, stage, confirmText, gap, fix };
+  const context: ChatContext = {
+    approving,
+    stepRunning,
+    connections: connections ?? undefined,
+    stage,
+    confirmText,
+    gap,
+    fix,
+    needs,
+    runBlock: plan ? runBlock(plan.steps.map((step) => ({ ...step, missing: step.missing.filter((field) => !fills.some((fill) => fill.stepId === step.id && fill.field === field)) }))) : "",
+  };
 
   return (
     <ChatView
@@ -805,6 +881,7 @@ export function AutomatiaClient() {
       onExample={() => setDraft(EXAMPLE)}
       onAcceptOffer={() => void runWorkflow("accept")}
       onCancelOffer={() => void runWorkflow("cancel")}
+      onPickNeed={(id, slug, name) => void pickNeed(id, slug, name)}
       onConnect={(app) => void connectApp(app)}
       onSecret={(app, values) => void submitSecret(app, values)}
       onGap={(value, display) => void answerGap(value, display)}
