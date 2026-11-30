@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { WorkflowFile } from "@/lib/n8n-workflow";
+import { WorkflowPreview } from "./workflow-preview";
 
 const WORD_MS = 32;
 
@@ -25,6 +26,7 @@ export function TemplateChat() {
   const [configured, setConfigured] = useState(false);
   const [confirmCreate, setConfirmCreate] = useState(false);
   const [created, setCreated] = useState("");
+  const [expanded, setExpanded] = useState<Card | null>(null);
 
   useEffect(() => {
     void fetch("/api/automatia/n8n").then(async (response) => {
@@ -54,6 +56,7 @@ export function TemplateChat() {
     setCard(null);
     setEditing(false);
     setChosen(null);
+    setExpanded(null);
     setCreated("");
     setConfirmCreate(false);
     try {
@@ -164,6 +167,15 @@ export function TemplateChat() {
                 </ul>
               )}
             </div>
+            {!editing && (
+              <div className="mt-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <p className="text-sm font-semibold">Preview</p>
+                  <button type="button" className="btn-ghost" onClick={() => setExpanded(card)}>Look closer</button>
+                </div>
+                <WorkflowPreview key={card.workflow.nodes.map((node) => node.id).join("-")} workflow={card.workflow} />
+              </div>
+            )}
             <div className="mt-4 flex flex-wrap gap-2">
               {editing ? (
                 <button type="button" className="btn-ink" onClick={() => void ask(request, edits.map((step) => step.trim()).filter(Boolean))}>Update</button>
@@ -180,6 +192,13 @@ export function TemplateChat() {
             <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
               {instructions.map((line) => <li key={line}>{line}</li>)}
             </ul>
+            <div className="mt-4">
+              <div className="mb-2 flex items-center justify-between">
+                <p className="text-sm font-semibold">Preview</p>
+                <button type="button" className="btn-ghost" onClick={() => setExpanded(chosen)}>Look closer</button>
+              </div>
+              <WorkflowPreview key={chosen.workflow.nodes.map((node) => node.id).join("-")} workflow={chosen.workflow} />
+            </div>
             <div className="mt-4 flex flex-wrap gap-2">
               <button type="button" className="btn-ink" onClick={() => download(chosen)}>Download .json</button>
               <button type="button" className="btn-ghost" onClick={() => void copy(chosen)}>{copied ? "Copied" : "Copy JSON"}</button>
@@ -204,6 +223,17 @@ export function TemplateChat() {
           </div>
         )}
       </div>
+      {expanded && (
+        <div className="fixed inset-0 z-50 flex flex-col bg-ground p-4 md:p-8" data-preview-expanded>
+          <div className="mb-3 flex items-center justify-between">
+            <p className="text-lg font-bold">A closer look</p>
+            <button type="button" className="btn-ink" onClick={() => setExpanded(null)}>Close</button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-hidden rounded-3xl bg-panel p-3 ring-1 ring-line">
+            <WorkflowPreview workflow={expanded.workflow} tall />
+          </div>
+        </div>
+      )}
       <form className="shrink-0 border-t border-line/70 py-2" onSubmit={(event) => { event.preventDefault(); void ask(draft); }}>
         <div className="flex items-end gap-2">
           <label className="sr-only" htmlFor="automatia-composer">Message</label>
