@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyPace, beginBridge, choiceNeedsFromPlan, clauseLine, friendlyReply, initialPace, nextTokenEnd, noteConnection, paceForLog, presentationAt, PRELUDE_MS, revealAt, settlePace, singularName, splitClauses, stepHeadline, tickBridge, tickPace, WORD_MS } from "./automatia-guide";
+import { chatFrames, type ChatLogEntry } from "./automatia";
+import { acceptStep, applyPace, beginBridge, choiceNeedsFromPlan, clauseLine, friendlyReply, initialPace, nextTokenEnd, noteConnection, paceForLog, presentationAt, PRELUDE_MS, revealAt, settlePace, singularName, splitClauses, stepHeadline, tickBridge, tickPace, WORD_MS } from "./automatia-guide";
 import { planConnect } from "./connect-flow";
 
 const PROMPT = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
@@ -137,6 +138,35 @@ test("a finished connection marks the card and does not reveal the next one yet"
   assert.equal(nextTokenEnd("Oh nice there", 0), 2);
   const reduced = tickPace(initialPace("One two three", steps), { reducedMotion: true });
   assert.equal(reduced.shown, "One two three".length);
+});
+
+test("a signed-in saved chat still accepts Looks good when the reply id is not opening", () => {
+  const reply = "I'll grab the captions, then I'll save them.";
+  const steps = [
+    { id: "s1", text: "1. Get your last 5 Instagram captions", apps: [{ slug: "instagram", name: "Instagram", connected: true }] },
+    { id: "s2", text: "2. Summarise the captions", apps: [{ slug: "utility", name: "Summarise", builtIn: true }] },
+  ];
+  const saved: ChatLogEntry[] = [
+    { id: "user-1", type: "user", text: "Summarise my last 5 Instagram captions into a new Google Doc" },
+    { id: "assistant-9", type: "assistant", text: reply },
+    { id: "choice-s1", type: "choices", needs: [steps[0]!] },
+  ];
+  const state = paceForLog(reply, steps, saved);
+  assert.equal(state.instant, true);
+  assert.equal(state.visible, 1);
+  assert.equal(state.shown, reply.length);
+  const accepted = acceptStep(state, "s1");
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.state.bridging, true);
+  assert.equal(accepted.state.steps[0]?.picked, "instagram");
+  let typing = accepted.state;
+  while (typing.bridging) typing = tickBridge(typing);
+  const moved = applyPace(saved, typing);
+  assert.match(moved.find((entry) => entry.id === "bridge-s2")?.text ?? "", /^Next, Summarise/);
+  assert.equal(moved.some((entry) => entry.id === "choice-s2"), true);
+  assert.equal(acceptStep(state, "missing-step").ok, false);
+  const failed = chatFrames(saved, null, false, { cardError: "I couldn't move past that step." });
+  assert.equal(failed.some((frame) => frame.type === "error" && frame.retry === true), true);
 });
 
 test("a signed-out connect click does not open a blank tab", () => {

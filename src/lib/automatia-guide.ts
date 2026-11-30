@@ -274,13 +274,26 @@ function wordTicks(reply: string): number {
  * A brand-new reply starts blank. The chat inserts an opening row with an empty
  * string before the timer runs, and that placeholder is not a finished message.
  * A row restored from history already holds its text, so it stays whole.
+ * Signed-in history often keeps that text under a different id, and may already
+ * contain the step card. That turn is still active.
  */
-export function paceForLog(reply: string, steps: ChoiceNeed[], log: { id?: string; type?: string; text?: string }[]): PaceState {
+export function paceForLog(reply: string, steps: ChoiceNeed[], log: { id?: string; type?: string; text?: string; needs?: { id?: string }[] }[]): PaceState {
   const opening = log.find((entry) => entry.id === "opening" && entry.type === "assistant");
-  const restored = Boolean(opening && (opening.text ?? "").trim().length > 0);
+  const spoken = log.some((entry) => entry.type === "assistant" && (entry.text ?? "").trim().length > 0);
+  const hasCard = log.some((entry) => entry.type === "choices" && (entry.needs?.length ?? 0) > 0);
+  const restored = Boolean((opening && (opening.text ?? "").trim().length > 0) || (!opening && (spoken || hasCard)));
   const base = initialPace(reply, steps);
   if (!restored) return base;
-  return { ...base, shown: reply.length, visible: 1, summary: false, instant: true };
+  return { ...base, shown: reply.length, visible: steps.length > 0 ? 1 : 0, summary: false, instant: true };
+}
+
+/** Accept the card the person clicked, even when the saved turn was not the active one. */
+export function acceptStep(state: PaceState, id: string): { state: PaceState; ok: boolean } {
+  const index = state.steps.findIndex((step) => step.id === id);
+  if (index < 0) return { state, ok: false };
+  const aligned: PaceState = { ...state, visible: index + 1, bridging: false, summary: false, shown: state.reply.length, bridge: "", bridgeShown: 0, closingShown: 0 };
+  const next = beginBridge(aligned);
+  return { state: next, ok: next.bridging === true || next.summary === true };
 }
 
 /** The reply as it would look after `elapsedMs`, one word per WORD_MS. Reduced motion shows it all. */
