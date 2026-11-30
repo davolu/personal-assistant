@@ -42,7 +42,7 @@ test("a reply is built from the request, not a tool description", () => {
       { title: "DEPRECATED: Use APP_CREATE_DOCUMENT instead", tool: "APP_COPY_DOCUMENT", app: { name: "Google Docs" } },
     ],
   }, 0);
-  assert.match(reply, /I'll start by grabbing your captions, then I'll put the captions in a new Google Doc/);
+  assert.match(reply, /I'll start by getting your captions, then I'll put the summary in a new Google Doc/);
   assert.doesNotMatch(reply, /I'll making|pagination|cursor|deprecated|APP_/i);
   assert.equal(looksTechnical(reply), false);
 });

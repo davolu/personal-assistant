@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { SUPPORTED_TOOLKITS, toolkitComposioSlug, toolkitLogo } from "@/lib/toolkits";
-import { emptyPickerLine, failureNext, stepFlow, stepHeadline, stepReady } from "@/lib/automatia-guide";
+import { emptyPickerLine, failureNext } from "@/lib/automatia-guide";
 import { planConnect } from "@/lib/connect-flow";
 import { approvalRowsFromPlan, askForField, confirmLine, contentChip, idFromLink, isEnumField, isIdField, isSelfField, namedLogin } from "@/lib/automatia-live";
 import {
@@ -37,7 +37,6 @@ import {
   riskyNote,
   unavailableLine,
   wantsPicker,
-  type AppConnection,
   type AppSuggestion,
   type ChatContext,
   type ChatLogEntry,
@@ -206,9 +205,12 @@ export function ChatView({
                   </button>
                 )}
                 {context?.showRun && index === frames.reduce((found, item, itemIndex) => (item.type === "assistant" ? itemIndex : found), -1) && plan && (
-                  <button type="button" className="btn-ink self-start disabled:opacity-60" disabled={loading} onClick={() => onRun(approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id))}>
-                    Run
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className="btn-ghost" disabled={loading} onClick={() => swap.onPreview?.()}>Preview</button>
+                    <button type="button" className="btn-ink self-start disabled:opacity-60" disabled={loading} onClick={() => onRun(approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id))}>
+                      Run
+                    </button>
+                  </div>
                 )}
                 {plan && isOffer(plan) && !blocksSteps(plan) && index === frames.findIndex((item) => item.type === "assistant") && (
                   <div className="flex flex-wrap gap-2">
@@ -226,7 +228,7 @@ export function ChatView({
           if (frame.type === "choices") {
             return (
               <div key={frame.key} data-choice-cards className="flex flex-col gap-2">
-                <ChoiceCards needs={frame.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name)} onConnect={onConnect} />
+                <ChoiceCards needs={frame.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name)} onConnect={onConnect} onChange={(id) => { setOpenStep(id); swap.onOpen(id); }} />
               </div>
             );
           }
@@ -258,7 +260,6 @@ export function ChatView({
           if (frame.type === "typing") return <TypingBubble key="typing" kind={loadKind} elapsed={elapsed} waking={waking} />;
           return null;
         })}
-        {plan && !context?.streaming && !context?.thinking && <PlanBoard plan={plan} highlighted={context?.highlighted} disabled={loading} onChange={(stepId) => { setOpenStep(stepId); swap.onOpen(stepId); }} onRemove={(index) => swap.onRemove?.(index)} onAdd={(index, text) => swap.onAdd?.(index, text)} onPreview={() => swap.onPreview?.()} onConnect={onConnect} connections={context?.connections} />}
         <div ref={endRef} />
       </div>
 
@@ -926,30 +927,32 @@ function BooleanAnswer({ disabled, onCommit }: { disabled: boolean; onCommit: (v
   );
 }
 
-function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullable<ChatContext["needs"]>; disabled: boolean; onPick: (id: string, slug: string, name: string) => void; onConnect: (app: PlanApp) => void }) {
+function ChoiceCards({ needs, disabled, onPick, onConnect, onChange }: { needs: NonNullable<ChatContext["needs"]>; disabled: boolean; onPick: (id: string, slug: string, name: string) => void; onConnect: (app: PlanApp) => void; onChange: (id: string) => void }) {
   return (
-    <div className="chat-card-in flex flex-col gap-3">
+    <div className="flex flex-col gap-3">
       {needs.map((need) => (
-        <div key={need.id} className="rounded-3xl bg-panel p-3 ring-1 ring-line">
-          <p className="text-sm font-semibold">{need.text}</p>
+        <div key={need.id} data-step-card={need.id} className="chat-card-in rounded-3xl bg-panel p-3 ring-1 ring-line">
+          <p className="text-sm font-semibold">{need.text.replace(/^\d+\.\s*/, (prefix) => prefix)}</p>
           <div className="mt-2 flex flex-wrap gap-2">
             {need.apps.map((app) => {
-              const chosen = need.picked === app.slug || app.connected === true;
+              if (app.builtIn) return <span key={app.slug} data-choice={app.slug} className="inline-flex min-h-11 items-center rounded-2xl bg-ground px-3 text-sm font-semibold">Built-in ✓</span>;
+              if (app.connected || need.picked === app.slug) return <span key={app.slug} data-choice={app.slug} aria-pressed="true" className="inline-flex min-h-11 items-center rounded-2xl bg-ground px-3 text-sm font-semibold">{app.name} ✓</span>;
               return (
-                <button key={app.slug} type="button" aria-pressed={chosen} data-choice={app.slug} className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${chosen ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled || chosen} onClick={() => {
-                  if (app.signedOut && !app.connected) {
+                <button key={app.slug} type="button" data-choice={app.slug} className="min-h-11 rounded-2xl bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => {
+                  if (app.signedOut) {
                     const next = planConnect({ signedOut: true, status: 401, slug: app.slug }).signIn;
                     if (next) window.location.assign(next);
                     return;
                   }
-                  if (app.connected) onPick(need.id, app.slug, app.name);
-                  else onConnect({ slug: app.slug, name: app.name, logo: null });
+                  onConnect({ slug: app.slug, name: app.name, logo: null });
                 }}>
                   {app.name}
-                  {app.connected ? " ✓ Connected" : chosen ? " ✓" : app.signedOut ? " · Sign in" : " · Connect"}
+                  {app.signedOut ? " · Sign in" : " · Connect"}
                 </button>
               );
             })}
+            <button type="button" className="btn-ghost" disabled={disabled} onClick={() => onChange(need.id)}>Change</button>
+            <button type="button" className="btn-ink" disabled={disabled} onClick={() => onPick(need.id, need.apps[0]?.slug ?? "chosen", need.apps[0]?.name ?? "this")}>Looks good</button>
           </div>
         </div>
       ))}
@@ -1728,55 +1731,6 @@ function TypingBubble({ kind, elapsed, waking }: { kind: LoadKind; elapsed: numb
       </span>
     </div>
   );
-}
-
-function PlanBoard({ plan, highlighted, disabled, connections, onChange, onRemove, onAdd, onPreview, onConnect }: { plan: Plan; highlighted?: string[]; disabled: boolean; connections?: AppConnection[]; onChange: (stepId: string) => void; onRemove: (index: number) => void; onAdd: (index: number, text: string) => void; onPreview: () => void; onConnect: (app: PlanApp) => void }) {
-  const [draft, setDraft] = useState<{ index: number; text: string } | null>(null);
-  const ready = plan.steps.every((step) => stepReady(step, plan.request ?? "", connections ?? []));
-  return (
-    <section className="chat-card-in flex flex-col gap-2" aria-label="Plan">
-      {plan.steps.map((step, index) => {
-        const flow = stepFlow(step, plan.request ?? "", index, plan.steps);
-        const linked = stepLink(step, connections);
-        return (
-          <article key={step.id} className={`rounded-3xl bg-panel p-3 ring-1 ${highlighted?.includes(step.id) ? "ring-yellow" : "ring-line"}`}>
-            <div className="flex items-start gap-3">
-              <span className="grid size-10 shrink-0 place-items-center rounded-full bg-ground ring-1 ring-line">
-                <AppIcon name={step.app?.name || "Step"} logo={null} />
-              </span>
-              <div className="min-w-0 flex-1">
-                <h2 className="text-sm font-bold leading-snug">{stepHeadline(step, plan.request ?? "", index, plan.steps)}</h2>
-                <p className="mt-1 text-xs text-muted">In: {flow.input}. Out: {flow.output}.</p>
-              </div>
-            </div>
-            <div className="mt-2 flex flex-wrap gap-2">
-              <button type="button" className="btn-ghost" disabled={disabled} onClick={() => onChange(step.id)}>Change</button>
-              <button type="button" className="btn-ghost" disabled={disabled} onClick={() => onRemove(index)}>Remove</button>
-              <button type="button" className="btn-ghost" disabled={disabled} onClick={() => setDraft({ index, text: "" })}>Add after</button>
-              {linked && linked.status !== "connected" ? (
-                <button type="button" className="min-h-11 rounded-2xl bg-yellow px-3 text-sm font-semibold text-ink" disabled={disabled} onClick={() => onConnect({ slug: step.app?.slug || "", name: step.app?.name || "App", logo: null })}>{step.app?.name} · Connect</button>
-              ) : null}
-            </div>
-            {draft?.index === index ? (
-              <form className="mt-2 flex gap-2" onSubmit={(event) => { event.preventDefault(); if (draft.text.trim()) onAdd(index, draft.text.trim()); setDraft(null); }}>
-                <input value={draft.text} onChange={(event) => setDraft({ index, text: event.target.value })} className="min-h-11 flex-1 rounded-full border border-line bg-ground px-3 text-sm outline-none" placeholder="What should this step do?" />
-                <button type="submit" className="btn-ink" disabled={disabled || !draft.text.trim()}>Add</button>
-              </form>
-            ) : null}
-          </article>
-        );
-      })}
-      <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn-ghost" disabled={disabled} onClick={onPreview}>Preview</button>
-        {!ready ? <p className="self-center text-xs text-muted">Run waits until every step is ready.</p> : null}
-      </div>
-    </section>
-  );
-}
-
-function stepLink(step: Plan["steps"][number], connections: AppConnection[] | undefined): AppConnection | undefined {
-  if (!step.app?.slug || step.app.slug === "utility") return undefined;
-  return connections?.find((item) => item.slug === step.app?.slug || item.name === step.app?.name);
 }
 
 function StepSheet({
