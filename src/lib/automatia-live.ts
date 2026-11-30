@@ -1,5 +1,6 @@
 /** Server-side Automatia execution helpers. No secrets and no network. */
 
+import { textSimilarity } from "@/assistant/memory";
 import { classifyEffect } from "@/assistant/policy";
 import { tokens } from "@/assistant/util";
 import type { Plan } from "@/lib/automatia";
@@ -11,7 +12,7 @@ const MAX_STEPS = 12;
 
 const STOP = new Set(["id", "ids", "the", "a", "an", "which", "what", "your", "you", "should", "for", "to", "of", "in", "on", "my", "me", "please", "select", "choose", "pick", "enter", "type", "this", "that", "and", "with"]);
 const QUERY_ARGS = ["query", "q", "search", "search_query", "searchquery"];
-const NAME_KEYS = ["name", "title", "display_name", "displayname", "full_name", "fullname", "label", "subject"];
+const NAME_KEYS = ["name", "title", "display_name", "displayname", "full_name", "fullname", "label", "subject", "caption"];
 const CONTENT_FIELD = /(message|body|subject|text|title|description|notes|note|query|prompt|content|markdown|comment|caption|summary|address)/i;
 const IDENTITY_FIELD = /(^|_)(id|ids|spreadsheet|sheet|channel|project|list|repo|repository|calendar|board|folder|database|workspace|page|notebook|base|table|mailbox|drive|pipeline|playlist|owner|parent|assignee)s?$/i;
 const READ_TOOL = /(^|_)(LIST|GET|SEARCH|FETCH|FIND|QUERY)(_|$)/;
@@ -24,6 +25,15 @@ export type ListedTool = {
   required: string[];
   queryArg: string | null;
   outputHasIdentity: boolean;
+};
+
+export type CatalogField = { name: string; description: string; required: boolean };
+
+export type CatalogTool = {
+  slug: string;
+  description: string;
+  inputs: CatalogField[];
+  outputs: CatalogField[];
 };
 
 export type LiveStep = {
@@ -114,6 +124,123 @@ export function normalizeListedTool(raw: unknown): ListedTool | null {
     queryArg: queryArgName(input),
     outputHasIdentity: schemaHasIdentity(output),
   };
+}
+
+const WRAPPER_FIELDS = new Set(["data", "error", "successful", "error_message", "logid"]);
+
+export function catalogFromRaw(raw: unknown): CatalogTool | null {
+  const listed = normalizeListedTool(raw);
+  if (!listed) return null;
+  const fn = isRecord(raw) && isRecord(raw.function) ? raw.function : null;
+  const input = isRecord(raw) ? raw.input_parameters ?? raw.inputParameters ?? fn?.parameters : null;
+  const output = isRecord(raw) ? raw.output_parameters ?? raw.outputParameters ?? raw.outputSchema ?? fn?.output : null;
+  return { slug: listed.slug, description: listed.description, inputs: schemaFields(input), outputs: schemaFields(output) };
+}
+
+/** Prefer a tool the request can actually run. An unmet required id counts against the current one. */
+export function preferTool(request: string, tools: CatalogTool[], current: string): CatalogTool | null {
+  const now = tools.find((tool) => tool.slug === current);
+  if (!now) return null;
+  const effect = classifyEffect(now.slug);
+  const unmetNow = unmetIds(now).length;
+  if (unmetNow === 0) return null;
+  const ranked = tools
+    .filter((tool) => tool.slug !== current && classifyEffect(tool.slug) === effect && unmetIds(tool).length < unmetNow)
+    .map((tool) => ({ tool, score: toolScore(request, tool) }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.tool.slug.localeCompare(b.tool.slug));
+  return ranked[0]?.tool ?? null;
+}
+
+/** A tool whose schema says it returns this id, and whose own required ids are already solvable. */
+export function chooseProducer(tools: CatalogTool[], missing: { name: string; description?: string }): CatalogTool | null {
+  const wanted = `${missing.name} ${missing.description ?? ""}`.trim();
+  if (!wanted) return null;
+  const ranked = tools
+    .filter((tool) => !tool.inputs.some((field) => field.required && field.name.toLowerCase() === missing.name.toLowerCase()))
+    .filter((tool) => unmetIds(tool).length === 0 && classifyEffect(tool.slug) === "read")
+    .map((tool) => ({ tool, score: producerScore(wanted, tool) }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.tool.slug.localeCompare(b.tool.slug));
+  return ranked[0]?.tool ?? null;
+}
+
+export function producerArgs(tool: CatalogTool, request: string): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  for (const field of tool.inputs) {
+    if (isSelfField(field.name, field.description) && /['"]me['"]/i.test(field.description)) args[field.name] = "me";
+  }
+  const limit = tool.inputs.find((field) => field.name === "limit" || field.name === "max_results" || field.name === "maxresults");
+  if (limit && /\blatest\b/i.test(request)) args[limit.name] = 5;
+  const fields = tool.inputs.find((field) => field.name === "fields");
+  const names = fields ? declaredNames(fields.description) : [];
+  const picked = names.filter((name) => name === "id" || tokenNear(request, name) || /time|date/i.test(name));
+  if (picked.length) args.fields = [...new Set(picked)].slice(0, 12).join(",");
+  return args;
+}
+
+/** The producer already returns the thing the request asked to keep, so a second fetch is unnecessary. */
+export function producerServesRequest(tool: CatalogTool, request: string): boolean {
+  return returnedNames(tool).some((name) => name !== "id" && tokenNear(request, name));
+}
+
+export function recordLines(records: Record<string, unknown>[]): string {
+  return records
+    .map((record) => {
+      const when = whenOf(record);
+      const body = longestText(record);
+      return [when, body].filter(Boolean).join(" — ");
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function contentFieldName(tool: CatalogTool): string {
+  const fields = tool.inputs.filter((field) => CONTENT_FIELD.test(field.name) && !isIdField(field.name, "", field.description));
+  return fields.sort((a, b) => textSimilarity("content text", `${b.name} ${b.description}`) - textSimilarity("content text", `${a.name} ${a.description}`))[0]?.name ?? "";
+}
+
+/** Swap a planned tool the request cannot satisfy, and drop questions that a producer will answer. */
+export function adjustPlannedTools(data: unknown, request: string, catalogs: Record<string, CatalogTool[]>): unknown {
+  if (!isRecord(data) || !Array.isArray(data.steps)) return data;
+  const steps = data.steps.map((step) => {
+    if (!isRecord(step) || typeof step.tool !== "string") return step;
+    const toolkit = step.tool.split("_")[0]?.toLowerCase() ?? "";
+    const next = preferTool(request, catalogs[toolkit] ?? [], step.tool);
+    if (!next) return step;
+    const sentence = next.description.split(/[.!?]/)[0]?.trim() || next.slug;
+    return { ...step, tool: next.slug, title: sentence.slice(0, 160), missing: unmetIds(next).map((field) => field.name) };
+  });
+  const ui = Array.isArray(data.ui)
+    ? data.ui.flatMap((piece) => {
+        const fieldName = piece && isRecord(piece) && typeof piece.field === "string" ? piece.field : "";
+        if (!isRecord(piece) || piece.type !== "question" || !fieldName) return [piece];
+        const step = steps.find((item) => isRecord(item) && item.id === piece.step_id);
+        const tool = isRecord(step) && typeof step.tool === "string" ? step.tool : "";
+        const toolkit = tool.split("_")[0]?.toLowerCase() ?? "";
+        const catalog = catalogs[toolkit] ?? [];
+        const description = catalog
+          .flatMap((item) => item.inputs)
+          .filter((field) => field.name === fieldName.toLowerCase())
+          .sort((a, b) => b.description.length - a.description.length)[0]?.description ?? "";
+        if (classifyEffect(tool) === "read" && chooseProducer(catalog, { name: fieldName, description })) return [];
+        return [piece];
+      })
+    : data.ui;
+  const summaryUi = Array.isArray(ui)
+    ? ui.map((piece) => {
+        if (!isRecord(piece) || piece.type !== "summary" || !Array.isArray(piece.steps)) return piece;
+        return {
+          ...piece,
+          steps: piece.steps.map((item) => {
+            if (!isRecord(item) || typeof item.step_id !== "string") return item;
+            const step = steps.find((entry) => isRecord(entry) && entry.id === item.step_id);
+            return isRecord(step) && typeof step.title === "string" ? { ...item, title: step.title } : item;
+          }),
+        };
+      })
+    : ui;
+  return { ...data, steps, ui: summaryUi };
 }
 
 export function chooseListTool(tools: ListedTool[], hint: { field: string; label?: string; help?: string | null }): ListedTool | null {
@@ -337,7 +464,7 @@ export function prepareStepArgs(step: Pick<LiveStep, "tool" | "title" | "text" |
   const args: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(resolved)) args[key] = coerceArg(key, value);
   if (wantsSubjectQuery(request, step)) applySubjectQuery(args, request);
-  if (isCreate(step)) nameCreated(args, request);
+  if (isCreate(step)) nameCreated(args, request, step.tool ?? "");
   const created = createdResource(outputs);
   for (const key of Object.keys(args)) {
     if (!/spreadsheet/i.test(key) || !isIdField(key)) continue;
@@ -405,14 +532,24 @@ export function selfIdentity(data: unknown): { id: string; label: string }[] {
   }
 }
 
-export function describeTool(raw: unknown): { required: string[]; dateFields: string[] } {
+export function describeTool(raw: unknown): { required: string[]; dateFields: string[]; contentFields: string[]; selfDefaults: Record<string, string> } {
   const props = inputProperties(raw);
   const fn = isRecord(raw) && isRecord((raw as { function?: unknown }).function) ? ((raw as { function: Record<string, unknown> }).function) : null;
   const input = isRecord(raw) ? (raw as { input_parameters?: unknown; inputParameters?: unknown }).input_parameters ?? (raw as { inputParameters?: unknown }).inputParameters ?? fn?.parameters : null;
   const required = isRecord(input) && Array.isArray(input.required) ? input.required.filter((item): item is string => typeof item === "string") : [];
+  const descriptions = fieldDescriptions(raw);
+  const selfDefaults: Record<string, string> = {};
+  for (const [name, description] of Object.entries(descriptions)) {
+    if (isSelfField(name, description) && /['"]me['"]/i.test(description)) selfDefaults[name] = "me";
+  }
+  const contentFields = Object.keys(props)
+    .filter((name) => CONTENT_FIELD.test(name) && !isIdField(name, "", descriptions[name]))
+    .sort((a, b) => textSimilarity("content text", `${b} ${descriptions[b] ?? ""}`) - textSimilarity("content text", `${a} ${descriptions[a] ?? ""}`));
   return {
     required: required.filter((field) => isIdField(field)),
     dateFields: Object.keys(props).filter((name) => /date|time|after|since|published/i.test(name)),
+    contentFields,
+    selfDefaults,
   };
 }
 
@@ -815,8 +952,9 @@ export async function runLiveSteps(
     prior?: Record<string, unknown>;
     request?: string;
     followUp?: (args: Record<string, unknown>) => Promise<ToolOutcome>;
-    describe?: (tool: string) => Promise<{ required: string[]; dateFields: string[] } | null>;
+    describe?: (tool: string) => Promise<{ required: string[]; dateFields: string[]; contentFields?: string[]; selfDefaults?: Record<string, string> } | null>;
     listIds?: (tool: string, field: string) => Promise<{ id: string; label: string }[]>;
+    supply?: (step: LiveStep, field: string) => Promise<{ data: unknown; direct: boolean } | null>;
   },
 ): Promise<void> {
   const outputs: Record<string, unknown> = { ...(options?.prior ?? {}) };
@@ -841,12 +979,29 @@ export async function runLiveSteps(
       return;
     }
     const described = options?.describe ? await options.describe(step.tool) : null;
+    for (const [key, value] of Object.entries(described?.selfDefaults ?? {})) {
+      if (!text(args[key]).trim()) args[key] = value;
+    }
+    if (isCreate(step)) {
+      const lines = recordLines(latestRecords(outputs));
+      const key = (described?.contentFields ?? []).find((name) => !text(args[name]).trim());
+      if (lines && key) args[key] = lines;
+    }
     const window = timeWindow(options?.request ?? "");
     const dated = Boolean(window && described && applyTimeWindow(args, described.dateFields, window.start));
     const missing = described ? missingRequiredIds(args, described.required) : [];
     if (missing.length) {
       const field = missing[0] ?? "";
-      const items = options?.listIds ? (await options.listIds(step.tool, field)).slice(0, 5) : [];
+      const supplied = options?.supply ? await options.supply(step, field) : null;
+      if (supplied?.direct) {
+        const data = supplied.data ?? {};
+        outputs[step.id] = data;
+        if (step.kind === "trigger") outputs.trigger = data;
+        const shown = resultCopy(step, data);
+        emit({ type: "step", step_id: step.id, status: "done", text: shown.text, items: shown.items, link: shown.link, field: null, data });
+        continue;
+      }
+      const items = supplied && !supplied.direct ? extractOptions(supplied.data).slice(0, 5) : options?.listIds ? (await options.listIds(step.tool, field)).slice(0, 5) : [];
       if (!items.length) {
         emit({ type: "step", step_id: step.id, status: "failed", text: plainMissing(step.appName, field, step.tool ?? "", step.title), items: [], link: null, field });
         return;
@@ -944,8 +1099,9 @@ function isPlaceholderTitle(value: unknown): boolean {
   return /^(untitled|new|spreadsheet|sheet|document|doc|file|page|item)( (spreadsheet|sheet|document|doc|file|page|item))?$/.test(cleaned);
 }
 
-function nameCreated(args: Record<string, unknown>, request: string) {
-  const name = resourceName(request, "spreadsheet");
+function nameCreated(args: Record<string, unknown>, request: string, tool = "") {
+  const noun = /document|\bdocs?\b/i.test(tool) && !/sheet/i.test(tool) ? "document" : "spreadsheet";
+  const name = resourceName(request, noun);
   const blank = (value: unknown) => isPlaceholderTitle(value);
   if ("title" in args) {
     if (blank(args.title)) args.title = name;
@@ -1058,14 +1214,14 @@ function scoreRecords(records: Record<string, unknown>[]): number {
   if (isHeaderList(records)) return -1;
   return records.reduce((score, record) => {
     if (isHeaderRecord(record)) return score;
-    const human = firstText(record, ["subject", "title", "snippet", "sender", "from", "login"]) || headerValue(record, ["subject", "from", "sender"]);
+    const human = firstText(record, ["subject", "title", "snippet", "caption", "sender", "from", "login"]) || headerValue(record, ["subject", "from", "sender"]);
     return score + (human ? 3 : 0);
   }, 0);
 }
 
 function itemFrom(record: Record<string, unknown>): ResultItem[] {
   if (isHeaderRecord(record)) return [];
-  const title = firstText(record, ["subject", "title", "summary", "login"]) || headerValue(record, ["subject", "title"]) || (!isHeaderRecord(record) ? firstText(record, ["name"]) : "");
+  const title = firstText(record, ["subject", "title", "summary", "caption", "login"]) || headerValue(record, ["subject", "title"]) || (!isHeaderRecord(record) ? firstText(record, ["name"]) : "");
   const who = person(record) || headerValue(record, ["from", "sender"]);
   const when = whenOf(record) || whenOf({ date: headerValue(record, ["date"]) });
   const snippet = firstText(record, ["snippet", "preview", "text", "body", "description"]);
@@ -1161,6 +1317,77 @@ function sanitizeArgs(value: unknown): Record<string, unknown> | null {
   }
   if (size > ARG_BUDGET) return null;
   return value;
+}
+
+function schemaFields(schema: unknown): CatalogField[] {
+  if (!isRecord(schema) || !isRecord(schema.properties)) return [];
+  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === "string").map((item) => item.toLowerCase()) : []);
+  return Object.entries(schema.properties).map(([key, value]) => ({
+    name: key.toLowerCase(),
+    description: isRecord(value) && typeof value.description === "string" ? value.description : "",
+    required: required.has(key.toLowerCase()),
+  }));
+}
+
+function unmetIds(tool: CatalogTool): CatalogField[] {
+  return tool.inputs.filter((field) => field.required && !isSelfField(field.name, field.description) && !satisfiable(field));
+}
+
+function satisfiable(field: CatalogField): boolean {
+  return CONTENT_FIELD.test(field.name) && !identityInput(field);
+}
+
+function identityInput(field: CatalogField): boolean {
+  if (isIdField(field.name, "", field.description)) return true;
+  return /id$/i.test(field.name) && /\b(id|identifier|uuid)\b/i.test(`${field.name} ${field.description}`);
+}
+
+function toolScore(request: string, tool: CatalogTool): number {
+  const parts = [tool.slug.replace(/_/g, " "), (tool.description.split(/[.!?]/)[0] ?? tool.description).slice(0, 240), ...tool.inputs.slice(0, 6).map((field) => `${field.name} ${field.description.slice(0, 120)}`)];
+  return parts.reduce((best, part) => Math.max(best, textSimilarity(request, part)), 0);
+}
+
+function namesTool(text: string, slug: string): boolean {
+  return new RegExp(`(^|[^A-Z0-9])${slug}([^A-Z0-9]|$)`).test(text.toUpperCase());
+}
+
+function producerScore(wanted: string, tool: CatalogTool): number {
+  const named = namesTool(wanted, tool.slug) ? 2 : 0;
+  const fields = returnedNames(tool).reduce((best, name) => Math.max(best, textSimilarity(wanted, `${name} ${tool.description.slice(0, 240)}`)), 0);
+  return named + Math.max(fields, textSimilarity(wanted, `${tool.slug.replace(/_/g, " ")} ${tool.description.slice(0, 240)}`));
+}
+
+function returnedNames(tool: CatalogTool): string[] {
+  const explicit = tool.outputs.filter((field) => !WRAPPER_FIELDS.has(field.name)).map((field) => field.name);
+  if (explicit.length) return explicit;
+  return [...new Set(tool.inputs.flatMap((field) => declaredNames(field.description)))];
+}
+
+function declaredNames(description: string): string[] {
+  const match = description.match(/(?:available fields|fields to (?:return|select)[^:]*):\s*([^.]+)/i);
+  if (!match?.[1]) return [];
+  return match[1].toLowerCase().split(/[^a-z0-9_]+/).filter((name) => name.length > 1);
+}
+
+function tokenNear(request: string, name: string): boolean {
+  const words = new Set(tokens(request));
+  return tokens(name.replace(/_/g, " ")).some((part) => {
+    if (words.has(part)) return true;
+    if (part.length < 5) return false;
+    for (const word of words) if (word.startsWith(part) || part.startsWith(word)) return true;
+    return false;
+  });
+}
+
+function longestText(record: Record<string, unknown>): string {
+  let best = "";
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value !== "string") continue;
+    const cleaned = value.replace(/\s+/g, " ").trim();
+    if (!cleaned || /^https?:\/\//i.test(cleaned) || /^\d{4}-\d{2}-\d{2}/.test(cleaned) || /time|date/i.test(key) || isIdField(key)) continue;
+    if (cleaned.length > best.length) best = cleaned;
+  }
+  return best.slice(0, 500);
 }
 
 function isListTool(slug: string): boolean {

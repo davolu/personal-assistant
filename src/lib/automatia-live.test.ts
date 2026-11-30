@@ -168,6 +168,41 @@ test("a run checks once, passes data along, and stops on a friendly failure", as
   assert.match(doneLine({ kind: "action", appName: "Google Sheets", tool: "GOOGLESHEETS_VALUES_UPDATE", title: "Add spreadsheet row" }, { updatedRows: 3, name: "Invoices" }), /Added 3 rows to Invoices/);
 });
 
+test("listed posts are written into the new document with their dates", async () => {
+  const calls: { tool: string; args: Record<string, unknown> }[] = [];
+  const events: { link: string | null }[] = [];
+  await runLiveSteps(
+    [
+      { id: "s1", tool: "APP_GET_MEDIA", title: "Get media", text: "", appName: "Photos", appSlug: "photos", writes: false, risky: false, requiresApproval: false, args: {} },
+      { id: "s2", tool: "APP_CREATE_DOCUMENT", title: "Create document", text: "", appName: "Docs", appSlug: "docs", writes: true, risky: false, requiresApproval: true, args: { title: "" } },
+    ],
+    async (tool, args) => {
+      calls.push({ tool, args });
+      return { ok: true, data: tool.endsWith("CREATE_DOCUMENT") ? { documentId: "doc_123456" } : {} };
+    },
+    (event) => {
+      if (event.type === "step" && event.status === "done") events.push({ link: event.link });
+    },
+    {
+      request: "Get my latest posts and save the captions to a doc",
+      describe: async (tool) =>
+        tool.endsWith("GET_MEDIA")
+          ? { required: ["media_id"], dateFields: [], contentFields: [], selfDefaults: {} }
+          : { required: [], dateFields: [], contentFields: ["text"], selfDefaults: {} },
+      supply: async () => ({
+        direct: true,
+        data: { items: [{ id: "1789", caption: "Agents for beginners", timestamp: "2026-11-26T10:00:00Z" }, { id: "1790", caption: "Second idea", timestamp: "2026-11-27T10:00:00Z" }] },
+      }),
+    },
+  );
+  assert.equal(calls.some((call) => call.tool.endsWith("GET_MEDIA")), false);
+  const written = String(calls.find((call) => call.tool.endsWith("CREATE_DOCUMENT"))?.args.text ?? "");
+  assert.match(written, /Agents for beginners/);
+  assert.match(written, /26 Nov/);
+  assert.match(written, /Second idea/);
+  assert.equal(events.at(-1)?.link, "https://docs.google.com/document/d/doc_123456/edit");
+});
+
 test("a trigger that is not a fetch does not pretend to listen", async () => {
   const quiet: string[] = [];
   const once: string[] = [];

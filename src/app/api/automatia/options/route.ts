@@ -1,5 +1,5 @@
 import { selfOptions } from "@/lib/automatia-self";
-import { chooseCreateTool, chooseListTool, enumDecision, extractOptions, inputProperties, isEnumField, isSelfField, logAutomatia, namedLogin, normalizeListedTool, resourceName, slugBag, type ListedTool } from "@/lib/automatia-live";
+import { catalogFromRaw, chooseCreateTool, chooseListTool, chooseProducer, enumDecision, extractOptions, inputProperties, isEnumField, isSelfField, logAutomatia, namedLogin, normalizeListedTool, producerArgs, resourceName, slugBag, type CatalogTool, type ListedTool } from "@/lib/automatia-live";
 import { connectionSnapshot } from "@/lib/connection-status";
 import { createComposioProvider } from "@/lib/composio-provider";
 import { getSession } from "@/lib/session";
@@ -38,9 +38,12 @@ export async function POST(request: Request) {
     if (decision?.mode === "fill") return Response.json({ mode: "fill", value: decision.value, label: decision.value }, { headers });
     if (decision?.mode === "chips") return Response.json({ mode: "pick", options: decision.options.map((value) => ({ id: value, label: value })) }, { headers });
   }
-  const catalog = await listToolkitTools(hint.toolkit);
+  const loaded = await listToolkitRaw(hint.toolkit);
+  const catalog = loaded.listed;
   const searched = hint.query ? await listToolkitTools(hint.toolkit, `${hint.query} ${hint.field}`.slice(0, 80)) : await listToolkitTools(hint.toolkit, `${hint.field} ${hint.label}`.slice(0, 80));
-  let match = chooseListTool(searched, hint);
+  const producer = chooseProducer(loaded.catalog, { name: hint.field, description: hint.help });
+  let match = producer ? loaded.listed.find((tool) => tool.slug === producer.slug) ?? null : null;
+  if (!match) match = chooseListTool(searched, hint);
   if (!match) match = chooseListTool(catalog, hint);
   const create = chooseCreateTool(catalog, hint.field);
   const createLabel = create ? `Create new ${hint.field.replace(/_id$/i, "").replace(/[_-]+/g, " ").trim() || "item"}` : "";
@@ -58,7 +61,7 @@ export async function POST(request: Request) {
     return Response.json({ mode: "link", options: [], createLabel }, { headers });
   }
   const provider = createComposioProvider({ slugsForUser: async () => slugBag(snapshot.active) });
-  const args: Record<string, unknown> = {};
+  const args: Record<string, unknown> = producer && producer.slug === match.slug ? producerArgs(producer, hint.request) : {};
   if (match.queryArg) args[match.queryArg] = hint.query ?? "";
   try {
     const outcome = await provider.call(session.user.id, match.slug, args);
@@ -100,13 +103,28 @@ function parseHint(body: unknown): { toolkit: string; name: string; field: strin
   const field = typeof raw.field === "string" ? raw.field.trim().slice(0, 80) : "";
   const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 180) : "";
   if (!toolkit || !field) return null;
-  const help = typeof raw.help === "string" ? raw.help.trim().slice(0, 300) : undefined;
+  const help = typeof raw.help === "string" ? raw.help.trim().slice(0, 800) : undefined
   const query = typeof raw.query === "string" ? raw.query.trim().slice(0, 80) : undefined;
   const request = typeof raw.request === "string" ? raw.request.trim().slice(0, 400) : "";
   const tool = typeof raw.tool === "string" && /^[A-Za-z0-9_]+$/.test(raw.tool) ? raw.tool : "";
   const required = raw.required !== false;
   const action = raw.action === "create" ? "create" : "";
   return { toolkit, name: name || toolkit, field, label, help, query, request, tool, required, action };
+}
+
+async function listToolkitRaw(toolkit: string): Promise<{ listed: ListedTool[]; catalog: CatalogTool[] }> {
+  try {
+    const { Composio } = await import("@composio/core");
+    const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+    const raw = (await composio.tools.getRawComposioTools({ toolkits: [toolkit], limit: 80 })) as unknown;
+    const list = Array.isArray(raw) ? raw : raw && typeof raw === "object" && "items" in raw && Array.isArray(raw.items) ? raw.items : [];
+    return {
+      listed: list.map((item) => normalizeListedTool(item)).filter((item): item is ListedTool => item !== null),
+      catalog: list.map((item) => catalogFromRaw(item)).filter((item): item is CatalogTool => item !== null),
+    };
+  } catch {
+    return { listed: [], catalog: [] };
+  }
 }
 
 async function listToolkitTools(toolkit: string, search?: string): Promise<ListedTool[]> {
