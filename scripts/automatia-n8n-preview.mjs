@@ -18,9 +18,10 @@ await page.goto(target, { waitUntil: "domcontentloaded", timeout: 60000 });
 for (const [name, prompt] of prompts) {
   await page.locator("#automatia-composer").fill(prompt);
   await page.getByRole("button", { name: "Send" }).click();
-  await page.locator("[data-template-card], [role=alert]").first().waitFor({ timeout: 120000 });
-  const alert = await page.getByRole("alert").count();
-  if (alert) throw new Error(await page.getByRole("alert").innerText());
+  const card = page.locator("[data-template-card]");
+  const failure = page.locator("[data-automatia-thread] [role=alert]");
+  await card.or(failure).first().waitFor({ timeout: 180000 });
+  if (await failure.count()) throw new Error((await failure.innerText()) || "template request failed");
   const text = await page.locator("[data-automatia-thread]").innerText();
   console.log(name, text.replace(/\s+/g, " ").slice(0, 280));
   if (/workday/i.test(text)) throw new Error(`${name} invented Workday`);

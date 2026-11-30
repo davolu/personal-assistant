@@ -1,3 +1,4 @@
+import path from "node:path";
 import { env, pipeline, type FeatureExtractionPipeline } from "@huggingface/transformers";
 
 export const EMBED_MODEL = "Xenova/all-MiniLM-L6-v2";
@@ -7,7 +8,12 @@ let extractor: FeatureExtractionPipeline | null = null;
 /** Mean-pooled MiniLM vectors, on CPU. The same model embeds the corpus and each request. */
 export async function embedTexts(texts: string[]): Promise<number[][]> {
   if (!extractor) {
-    env.cacheDir = process.env.MINILM_CACHE || ".cache/minilm";
+    // The model ships with the app. A serverless disk cannot download it on the first request.
+    env.localModelPath = process.env.MINILM_DIR || path.join(process.cwd(), "models/minilm");
+    env.allowLocalModels = true;
+    env.allowRemoteModels = false;
+    env.useFSCache = false;
+    env.useBrowserCache = false;
     // The pipeline overload union is too large for TypeScript to name.
     // @ts-expect-error TS2590
     extractor = await pipeline("feature-extraction", EMBED_MODEL, { dtype: "q8" });

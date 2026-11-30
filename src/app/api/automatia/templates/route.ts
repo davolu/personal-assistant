@@ -16,7 +16,8 @@ export async function POST(request: Request) {
     const cards = matched.cards.filter((card) => validateWorkflow(card.workflow).ok);
     if (cards.length === 0) return Response.json({ error: "I couldn't find a workflow for that." }, { status: 404 });
     return Response.json({ reply: matched.reply, instructions: importInstructions(), cards });
-  } catch {
+  } catch (error) {
+    console.error("template match failed", error);
     return Response.json({ error: "I couldn't look through the workflows. Try again." }, { status: 502 });
   }
 }

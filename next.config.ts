@@ -67,8 +67,7 @@ const nextConfig: NextConfig = {
   ],
   outputFileTracingIncludes: {
     ...Object.fromEntries(desktopRoutes.map((route) => [route, desktopTrace])),
-    "/api/automatia/templates/route": ["./node_modules/onnxruntime-node/**/*", "./node_modules/onnxruntime-web/**/*", "./node_modules/@huggingface/transformers/**/*"],
-    "/api/automatia/n8n/route": ["./node_modules/onnxruntime-node/**/*", "./node_modules/onnxruntime-web/**/*", "./node_modules/@huggingface/transformers/**/*"],
+    "/api/automatia/templates/route": ["./node_modules/onnxruntime-node/**/*", "./node_modules/onnxruntime-web/**/*", "./node_modules/@huggingface/transformers/**/*", "./models/minilm/**/*"],
   },
   cacheComponents: true,
   partialPrefetching: true,
