@@ -217,7 +217,7 @@ test("the opening summarises every step and connect comes before questions", () 
     ],
     stage: "ready",
   });
-  assert.deepEqual(waiting.map((frame) => frame.type), ["user", "connect"]);
+  assert.deepEqual(waiting.map((frame) => frame.type), ["user", "connect", "question"]);
   const gate = waiting.find((frame) => frame.type === "connect");
   assert.equal(gate && gate.type === "connect" ? gate.name : "", "Higgsfield");
   const ready = chatFrames([{ id: "u1", type: "user", text: "Generate AI viral videos" }, { id: "q1", type: "question", question }], plan, false, {
@@ -404,10 +404,11 @@ test("ui pieces drive one question, plain labels, and the chat order", () => {
     plan,
     false,
   );
-  assert.deepEqual(retried.map((frame) => frame.type), ["user", "assistant", "user", "error", "question"]);
+  assert.deepEqual(retried.map((frame) => frame.type), ["user", "assistant", "question", "user", "error", "question"]);
   const asked = retried.filter((frame) => frame.type === "question");
-  assert.equal(asked.length, 1);
-  assert.equal(asked[0]?.type === "question" && asked[0].locked, false);
+  assert.equal(asked.length, 2);
+  assert.equal(asked[0]?.type === "question" && asked[0].locked, true);
+  assert.equal(asked[1]?.type === "question" && asked[1].locked, false);
 });
 
 test("variable pills keep their spacing and object fields stay plain", () => {

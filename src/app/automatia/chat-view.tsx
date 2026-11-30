@@ -192,9 +192,6 @@ export function ChatView({
             return (
               <div key={`assistant-${index}`} className={`flex flex-col gap-2 ${BUBBLE}`}>
                 <Speech text={frame.text} />
-                {context?.stage === "choose" && context.needs && context.needs.length > 0 && index === frames.findIndex((item) => item.type === "assistant") && (
-                  <ChoiceCards needs={context.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name)} onConnect={onConnect} />
-                )}
                 {index === frames.findIndex((item) => item.type === "assistant") && plan && plan.steps.length > 0 && (
                   <button type="button" className="self-start text-sm font-semibold text-accent-dark" onClick={() => setOpenStep(plan.steps[0]?.id || null)}>
                     Details
@@ -213,11 +210,18 @@ export function ChatView({
               </div>
             );
           }
+          if (frame.type === "choices") {
+            return (
+              <div key={frame.key} data-choice-cards>
+                <ChoiceCards needs={frame.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name)} onConnect={onConnect} />
+              </div>
+            );
+          }
           if (frame.type === "connect") {
             return <ConnectBubble key={`connect-${frame.slug}`} app={{ slug: frame.slug, name: frame.name, logo: frame.logo ?? null }} status={frame.status} fields={frame.fields} alternatives={frame.alternatives} disabled={loading} onConnect={onConnect} onSecret={onSecret} />;
           }
           if (frame.type === "question") {
-            return <QuestionBubble key={frame.key} question={frame.question} plan={plan} disabled={loading} onAnswer={onAnswer} onReconnect={onConnect} />;
+            return <QuestionBubble key={frame.key} question={frame.question} plan={plan} disabled={loading || frame.locked} onAnswer={onAnswer} onReconnect={onConnect} />;
           }
           if (frame.type === "change") return <ChangeBubble key={`change-${index}`} text={frame.text} />;
           if (frame.type === "error") return <ErrorBubble key={`error-${index}`} text={frame.text} />;
@@ -901,18 +905,16 @@ function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullabl
         <div key={need.id} className="rounded-3xl bg-panel p-3 ring-1 ring-line">
           <p className="text-sm font-semibold">{need.text}</p>
           <div className="mt-2 flex flex-wrap gap-2">
-            {need.apps.map((app) => (
-              <button key={app.slug} type="button" className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${need.picked === app.slug ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled} onClick={() => (app.connected ? onPick(need.id, app.slug, app.name) : onConnect({ slug: app.slug, name: app.name, logo: null }))}>
-                {app.name}
-                {app.connected ? " ✓" : " · Connect"}
-              </button>
-            ))}
+            {need.apps.map((app) => {
+              const chosen = need.picked === app.slug;
+              return (
+                <button key={app.slug} type="button" aria-pressed={chosen} data-choice={app.slug} className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${chosen ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled || Boolean(need.picked && !chosen)} onClick={() => (app.connected ? onPick(need.id, app.slug, app.name) : onConnect({ slug: app.slug, name: app.name, logo: null }))}>
+                  {app.name}
+                  {chosen || app.connected ? " ✓" : " · Connect"}
+                </button>
+              );
+            })}
           </div>
-          {need.picked && (
-            <button type="button" className="mt-2 text-sm font-semibold text-accent-dark" onClick={() => onPick(need.id, "", need.apps.find((app) => app.slug === need.picked)?.name ?? "")}>
-              Change
-            </button>
-          )}
         </div>
       ))}
     </div>

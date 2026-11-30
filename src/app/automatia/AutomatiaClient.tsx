@@ -90,22 +90,16 @@ export function AutomatiaClient() {
   function withPlan(entries: ChatLogEntry[], next: Plan): ChatLogEntry[] {
     let updated = entries;
     const opening = friendlyReply({ request: next.request, steps: next.steps });
-    const answered = updated.some((entry) => entry.type === "question" && entry.state === "answered");
     const assistantIndex = updated.findIndex((entry) => entry.type === "assistant");
     if (opening && assistantIndex < 0) updated = [...updated, { id: nextId("assistant"), type: "assistant", text: opening }];
-    else if (opening && assistantIndex >= 0 && !answered) {
-      const copy = [...updated];
-      const current = copy[assistantIndex];
-      if (current?.type === "assistant") copy[assistantIndex] = { ...current, text: opening };
-      updated = copy;
-    }
     const change = changeMessage(next);
     if (change && !updated.some((entry) => entry.type === "change" && entry.text === change)) {
       updated = [...updated, { id: nextId("change"), type: "change", text: change }];
     }
     const active = activeQuestion(next);
+    const waitingForChoice = planNeeds(next).length > 0 && !updated.some((entry) => entry.type === "choices" && entry.needs.some((need) => need.picked));
     const open = active ? updated.some((entry) => entry.type === "question" && entry.question.id === active.id && (entry.state ?? "open") !== "answered") : false;
-    if (active && !open) updated = [...updated, { id: nextId("q"), type: "question", question: active, state: "open" }];
+    if (active && !open && !waitingForChoice) updated = [...updated, { id: nextId("q"), type: "question", question: active, state: "open" }];
     return updated;
   }
 
@@ -722,12 +716,22 @@ export function AutomatiaClient() {
           return [{ id: item.id, text: item.text, apps }];
         });
         setNeeds(next);
-        const choice = next.find((item) => item.apps.length >= 2);
-        if (choice) {
-          const connected = choice.apps.find((app) => app.connected)?.name;
-          setLog((entries) => entries.map((entry) => (entry.type === "assistant" ? { ...entry, text: friendlyReply({ request: plan.request, steps: plan.steps, choice: { need: choice.text, options: choice.apps.slice(0, 2).map((app) => app.name), connected } }) } : entry)));
+        if (next.some((item) => item.apps.length > 0)) {
+          setLog((entries) => {
+            const index = entries.findIndex((entry) => entry.type === "choices");
+            if (index < 0) return [...entries, { id: nextId("choices"), type: "choices", needs: next }];
+            const current = entries[index];
+            if (current?.type !== "choices") return entries;
+            const merged = next.map((item) => ({ ...item, picked: current.needs.find((need) => need.id === item.id)?.picked }));
+            const copy = [...entries];
+            copy[index] = { ...current, needs: merged };
+            return copy;
+          });
         }
-        if (next.every((item) => item.apps.length === 0)) setStage(activeQuestion(plan) ? "ready" : "gaps");
+        if (next.every((item) => item.apps.length === 0)) {
+          setLog((entries) => withPlan(entries, plan));
+          setStage(activeQuestion(plan) ? "ready" : "gaps");
+        }
       })
       .catch(() => {
         if (!stop) setStage(activeQuestion(plan) ? "ready" : "gaps");
@@ -744,6 +748,10 @@ export function AutomatiaClient() {
     }
     const next = needs.map((item) => (item.id === id ? { ...item, picked: slug } : item));
     setNeeds(next);
+    setLog((entries) => {
+      const marked = entries.map((entry) => (entry.type === "choices" ? { ...entry, needs: entry.needs.map((item) => (item.id === id ? { ...item, picked: slug } : item)) } : entry));
+      return next.some((item) => item.apps.length > 0 && !item.picked) || !plan ? marked : withPlan(marked, plan);
+    });
     if (!plan || next.some((item) => item.apps.length > 0 && !item.picked)) return;
     let updated = plan;
     for (const item of next) {

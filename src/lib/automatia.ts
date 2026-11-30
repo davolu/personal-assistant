@@ -413,15 +413,18 @@ export type ChatContext = {
   confirmText?: string;
   gap?: FieldAsk | null;
   fix?: FieldAsk | null;
-  needs?: { id: string; text: string; apps: { slug: string; name: string; connected?: boolean }[]; picked?: string }[];
+  needs?: ChoiceNeed[];
   runBlock?: string;
 };
+
+export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean }[]; picked?: string };
 
 export type PlanApp = { slug: string; name: string; logo: string | null };
 
 export type ChatLogEntry =
   | { id: string; type: "user"; text: string; small?: boolean }
   | { id: string; type: "assistant"; text: string }
+  | { id: string; type: "choices"; needs: ChoiceNeed[] }
   | { id: string; type: "question"; question: UiQuestion; state?: "open" | "answered" }
   | { id: string; type: "change"; text: string }
   | { id: string; type: "error"; text: string }
@@ -432,6 +435,7 @@ export type ChatLogEntry =
 export type ChatFrame =
   | { type: "user"; text: string; small?: boolean }
   | { type: "assistant"; text: string }
+  | { type: "choices"; key: string; needs: ChoiceNeed[] }
   | { type: "connect"; name: string; slug: string; logo?: string | null; status: AppConnectionStatus; fields?: { name: string; label: string }[]; alternatives?: { slug: string; name: string }[] }
   | { type: "question"; key: string; question: UiQuestion; locked: boolean }
   | { type: "change"; text: string }
@@ -975,22 +979,17 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
       continue;
     }
     if (entry.type === "assistant") {
-      if (waitingToConnect) continue;
       frames.push({ type: "assistant", text: entry.text });
       placed = true;
       continue;
     }
+    if (entry.type === "choices") {
+      frames.push({ type: "choices", key: entry.id, needs: entry.needs });
+      continue;
+    }
     if (entry.type === "question") {
-      if (context?.stage === "choose") continue;
       const locked = entry.state === "answered" || entry.id !== lastOpenId;
-      if (locked) continue;
-      if (waitingToConnect && plan) continue;
-      const connect = plan ? connectFrameForQuestion(plan, entry.question, context?.connections) : null;
-      if (connect) {
-        frames.push(connect);
-        continue;
-      }
-      frames.push({ type: "question", key: entry.id, question: entry.question, locked: false });
+      frames.push({ type: "question", key: entry.id, question: entry.question, locked });
       continue;
     }
     frames.push(entry);
