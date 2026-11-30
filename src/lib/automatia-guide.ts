@@ -1,7 +1,8 @@
-import { textSimilarity } from "@/assistant/memory";
+import { cosine, textSimilarity } from "@/assistant/memory";
 import type { ChoiceNeed, Plan, Step } from "@/lib/automatia";
+import { localEmbed } from "@/lib/automatia-utilities";
 
-export type GuideStep = { title?: string; text?: string; tool?: string | null; kind?: string; app?: { name?: string } | null };
+export type GuideStep = { title?: string; text?: string; tool?: string | null; kind?: string; app?: { name?: string; slug?: string } | null };
 
 const OPENERS = ["Oh nice, that's a good one!", "Love this.", "Okay, this is a fun one.", "Alright, I can see it."];
 const CLOSERS = ["Sound good?", "Want me to go ahead?", "Shall we?"];
@@ -34,12 +35,33 @@ export function requestNouns(request: string, appNames: string[] = []): string[]
   return [...new Set(request.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 3 && !NOUN_STOP.has(word) && !app.has(word) && !looksTechnical(word)))];
 }
 
-function phraseStep(step: GuideStep, request: string, appNames: string[], earlier: GuideStep[]): { by: string; next: string } {
+const SOURCE_ROLE = "my existing captions posts messages I already have";
+const DEST_ROLE = "into a new document doc page I create";
+
+/** A step is a source when its words are the thing being used, and a destination when they are the new place. */
+export function stepRole(step: GuideStep, request: string): "source" | "destination" | "transform" {
+  if ((step.tool ?? "").startsWith("UTILITY_") || step.app?.slug === "utility") return "transform";
+  const app = step.app?.name?.trim() || "";
+  const head = app.toLowerCase().split(" ")[0] ?? "";
+  const at = head ? request.toLowerCase().indexOf(head) : -1;
+  const window = at >= 0 ? request.slice(at, at + Math.max(app.length, head.length) + 28) : request;
+  const vector = localEmbed(`${app} ${step.title ?? ""} ${window}`);
+  const source = cosine(vector, localEmbed(SOURCE_ROLE));
+  const destination = cosine(vector, localEmbed(DEST_ROLE));
+  return source >= destination ? "source" : "destination";
+}
+
+function phraseStep(step: GuideStep, request: string, appNames: string[]): { by: string; next: string } {
   const object = requestNouns(request, appNames)[0] || "that";
   const place = singularName(step.app?.name?.trim() || "place");
-  if (/summar/i.test(step.tool ?? "")) return { by: `summarising your ${object}`, next: `summarise your ${object}` };
-  if (!isReadStep(step) && earlier.some((item) => /summar/i.test(item.tool ?? ""))) return { by: `putting the summary in a new ${place}`, next: `put the summary in a new ${place}` };
-  return spokenAction(request, step.app?.name?.trim() ?? "", isReadStep(step), appNames);
+  const count = request.match(/\b(?:last|latest|first|recent|newest)\s+(\d{1,2})\b/i)?.[1];
+  const role = stepRole(step, request);
+  if (role === "transform") return { by: `summarising your ${object}`, next: `summarise your ${object}` };
+  if (role === "source") {
+    const bit = `${count ? `last ${count} ` : ""}${object}`;
+    return { by: `getting your ${bit}`, next: `get your ${bit}` };
+  }
+  return { by: `putting the summary in a new ${place}`, next: `put the summary in a new ${place}` };
 }
 
 export function stepReady(step: { tool?: string | null; missing?: string[]; app?: { slug?: string; name?: string } | null }, request: string, connections: { slug: string; name: string; status: string }[]): boolean {
@@ -65,8 +87,8 @@ function sharedObject(request: string, steps: GuideStep[]): string {
 
 export function stepFlow(step: GuideStep, request: string, index: number, steps: GuideStep[]): { input: string; output: string } {
   const object = sharedObject(request, steps);
-  if (/summar/i.test(step.tool ?? "")) return { input: `the ${object}`, output: "a short version" };
-  if (isReadStep(step)) return { input: "your account", output: `the ${object}` };
+  if (stepRole(step, request) === "transform") return { input: `the ${object}`, output: "a short version" };
+  if (stepRole(step, request) === "source") return { input: "your account", output: `the ${object}` };
   const carried = steps.slice(0, index).some((item) => /summar/i.test(item.tool ?? ""));
   return { input: carried ? "the summary" : `the ${object}`, output: `a new ${singularName(step.app?.name?.trim() || "document")}` };
 }
@@ -76,9 +98,10 @@ export function stepHeadline(step: GuideStep, request: string, index: number, st
   const count = request.match(/\b(?:last|latest|first|recent|newest)\s+(\d{1,2})\b/i)?.[1];
   const app = step.app?.name?.trim() || "";
   const number = `${index + 1}. `;
-  if (/summar/i.test(step.tool ?? "")) return `${number}Summarise the ${object}`;
-  if (isReadStep(step)) return `${number}Get your ${count ? `last ${count} ` : ""}${object}${app ? ` from ${app}` : ""}`;
-  const carried = steps.slice(0, index).some((item) => /summar/i.test(item.tool ?? ""));
+  const role = stepRole(step, request);
+  if (role === "transform") return `${number}Summarise the ${object}`;
+  if (role === "source") return `${number}Get your ${count ? `last ${count} ` : ""}${app ? `${app} ` : ""}${object}`.replace(/\s+/g, " ").trim();
+  const carried = steps.slice(0, index).some((item) => stepRole(item, request) === "transform");
   return `${number}Create a new ${singularName(app || "document")} with the ${carried ? "summary" : object}`;
 }
 
@@ -107,9 +130,9 @@ export function friendlyReply(input: { request?: string; steps: GuideStep[]; cho
   const request = input.request ?? "";
   const clauses = splitClauses(request);
   const appNames = work.map((step) => step.app?.name?.trim() ?? "").filter(Boolean);
-  const actions = work.map((step, index) => phraseStep(step, request, appNames, work.slice(0, index)));
+  const actions = work.map((step) => phraseStep(step, request, appNames));
   let body = actions.length === 0 ? "I'll take care of it." : actions.length === 1 ? `I'll start by ${actions[0]?.by}.` : `I'll start by ${actions[0]?.by}, then I'll ${actions.slice(1).map((item) => item.next).join(", then I'll ")}.`;
-  if (clauses.length > 1) {
+  if (clauses.length > 1 && clauses.length === work.length) {
     const bits = clauses.map(clauseLine);
     body = clauses[0]?.trigger ? `${bits[0]}. Then I'll ${bits.slice(1).join(", then ")}.` : `I'll ${bits.join(", then ")}.`;
   }
@@ -159,33 +182,18 @@ function appInClause(clause: string, fallback?: string): string {
 }
 
 export function choiceNeedsFromPlan(plan: Plan, signedOut = false): ChoiceNeed[] {
-  const clauses = splitClauses(plan.request ?? "");
   const steps = plan.steps.filter((step) => !isContentStep(step));
-  const triggerStep = steps.find((step) => step.kind === "trigger");
-  const actions = steps.filter((step) => step.kind !== "trigger");
-  const trigger = clauses.find((clause) => clause.trigger);
-  const jobs = clauses.filter((clause) => !clause.trigger);
-  const cards: ChoiceNeed[] = [];
-  if (trigger) {
-    const name = appInClause(trigger.text, triggerStep?.app?.name);
-    cards.push(card(triggerStep?.id || "trigger", clauseLine(trigger), name, triggerStep?.app?.slug, signedOut));
-  }
-  jobs.forEach((clause, index) => {
-    const step = actions[index];
-    const name = appInClause(clause.text, step?.app?.name);
-    cards.push(card(step?.id || `step-${index + 1}`, clauseLine(clause), name, step?.app?.slug, signedOut));
-  });
-  if (cards.length > 0 && cards.length === steps.length) return cards.filter((item) => item.apps.length > 0 || item.text);
   return steps.flatMap((step, index) => {
-    const name = step.app?.name?.trim();
+    const builtIn = (step.tool ?? "").startsWith("UTILITY_") || step.app?.slug === "utility";
+    const name = step.app?.name?.trim() || (builtIn ? "Built-in" : "");
     if (!name) return [];
-    return [card(step.id, stepHeadline(step, plan.request ?? "", index, steps), name, step.app?.slug, signedOut)];
+    return [card(step.id, stepHeadline(step, plan.request ?? "", index, steps), name, step.app?.slug, signedOut && !builtIn, builtIn)];
   });
 }
 
-function card(id: string, text: string, name: string, slug: string | undefined, signedOut: boolean): ChoiceNeed {
+function card(id: string, text: string, name: string, slug: string | undefined, signedOut: boolean, builtIn = false): ChoiceNeed {
   if (!name) return { id, text, apps: [] };
-  return { id, text, apps: [{ slug: slug || name.toLowerCase().replace(/[^a-z0-9]+/g, ""), name, connected: false, signedOut }] };
+  return { id, text, apps: [{ slug: slug || name.toLowerCase().replace(/[^a-z0-9]+/g, ""), name, connected: false, signedOut, builtIn }] };
 }
 
 export type PaceState = {
@@ -195,10 +203,16 @@ export type PaceState = {
   visible: number;
   summary: boolean;
   instant?: boolean;
+  bridging?: boolean;
+  bridgeFor?: string;
+  bridge: string;
+  bridgeShown: number;
+  closing: string;
+  closingShown: number;
 };
 
 export function initialPace(reply: string, steps: ChoiceNeed[]): PaceState {
-  return { reply, shown: 0, steps, visible: 0, summary: false };
+  return { reply, shown: 0, steps, visible: 0, summary: false, bridge: "", bridgeShown: 0, closing: "", closingShown: 0 };
 }
 
 /** One word of the reply. Fast enough to feel typed, slow enough to read. */
@@ -216,15 +230,34 @@ export function presentationAt(reply: string, cardCount: number, elapsedMs: numb
   if (elapsedMs < PRELUDE_MS) return { text: "", dots: true, cards: 0 };
   const typed = revealAt(reply, elapsedMs - PRELUDE_MS);
   if (typed.length < reply.length) return { text: typed, dots: false, cards: 0 };
-  const after = elapsedMs - PRELUDE_MS - wordTicks(reply) * WORD_MS;
-  if (after < CARD_MS) return { text: reply, dots: false, cards: 0 };
-  return { text: reply, dots: false, cards: Math.min(cardCount, Math.floor(after / CARD_MS)) };
+  return { text: reply, dots: false, cards: cardCount > 0 ? 1 : 0 };
 }
 
 export function applyPresentation(state: PaceState, elapsedMs: number, reducedMotion = false): PaceState {
-  if (state.instant) return state;
+  if (state.instant || state.bridging || state.summary || state.visible > 1) return state;
   const view = presentationAt(state.reply, state.steps.length, elapsedMs, reducedMotion);
-  return { ...state, shown: view.text.length, visible: Math.min(state.steps.length, view.cards) };
+  if (state.shown >= state.reply.length && state.visible >= 1) return state;
+  return { ...state, shown: view.text.length, visible: Math.max(state.visible, Math.min(1, view.cards)) };
+}
+
+/** Accept the card on screen. The next card waits until the short line between them has been typed. */
+export function beginBridge(state: PaceState): PaceState {
+  if (state.summary || state.bridging || state.visible < 1) return state;
+  const steps = state.steps.map((step, index) => (index === state.visible - 1 ? { ...step, picked: step.picked || step.apps[0]?.slug || "chosen" } : step));
+  if (state.visible >= state.steps.length) return { ...state, steps, summary: true, closing: "Here's the plan, sound good?", closingShown: 0 };
+  const upcoming = state.steps[state.visible];
+  const line = `Next, ${(upcoming?.text ?? "the next step").replace(/^\d+\.\s*/, "")}.`;
+  return { ...state, steps, bridging: true, bridge: line, bridgeShown: 0, bridgeFor: upcoming?.id ?? "" };
+}
+
+export function tickBridge(state: PaceState): PaceState {
+  if (state.bridging) {
+    const bridgeShown = state.bridgeShown >= state.bridge.length ? state.bridge.length : nextTokenEnd(state.bridge, state.bridgeShown);
+    if (bridgeShown >= state.bridge.length) return { ...state, bridging: false, bridgeShown, visible: Math.min(state.steps.length, state.visible + 1) };
+    return { ...state, bridgeShown };
+  }
+  if (state.summary && state.closing && state.closingShown < state.closing.length) return { ...state, closingShown: nextTokenEnd(state.closing, state.closingShown) };
+  return state;
 }
 
 function wordTicks(reply: string): number {
@@ -247,7 +280,7 @@ export function paceForLog(reply: string, steps: ChoiceNeed[], log: { id?: strin
   const restored = Boolean(opening && (opening.text ?? "").trim().length > 0);
   const base = initialPace(reply, steps);
   if (!restored) return base;
-  return { ...base, shown: reply.length, visible: steps.length, summary: false, instant: true };
+  return { ...base, shown: reply.length, visible: 1, summary: false, instant: true };
 }
 
 /** The reply as it would look after `elapsedMs`, one word per WORD_MS. Reduced motion shows it all. */
@@ -297,13 +330,7 @@ export function noteConnection(state: PaceState, linked: { slug: string; name: s
       return { ...app, connected: true };
     }),
   }));
-  let next: PaceState = changed ? { ...state, steps } : state;
-  while (!next.summary && next.visible >= 1 && next.shown >= next.reply.length) {
-    const current = next.steps[next.visible - 1];
-    if (!current || current.picked || !current.apps.some((app) => app.connected)) break;
-    next = settlePace(next, current.id);
-  }
-  return next;
+  return changed ? { ...state, steps } : state;
 }
 
 function sameLabel(left: string, right: string): boolean {
@@ -322,26 +349,27 @@ export function settlePace(state: PaceState, id: string): PaceState {
 export function applyPace(entries: { id: string; type: string; text?: string; needs?: ChoiceNeed[] }[], state: PaceState): typeof entries {
   const text = state.reply.slice(0, state.shown);
   let next = entries.map((entry) => (entry.type === "assistant" && entry.id === "opening" ? { ...entry, text } : entry));
-  for (let index = 0; index < state.visible; index += 1) {
+  const shown = state.bridging ? state.visible : state.visible;
+  for (let index = 0; index < shown; index += 1) {
     const step = state.steps[index];
     if (!step) continue;
-    const choiceId = `choice-${step.id}`;
-    if (!next.some((entry) => entry.id === choiceId)) {
-      if (index > 0) {
-        const previous = state.steps[index - 1];
-        const bridgeId = `bridge-${step.id}`;
-        if (!next.some((entry) => entry.id === bridgeId)) {
-          const ready = previous?.apps[0]?.name || "That";
-          next = [...next, { id: bridgeId, type: "assistant", text: `${ready}'s already connected ✓. Next up, ${step.text}.` }];
-        }
-      }
-      next = [...next, { id: choiceId, type: "choices", needs: [step] }];
-    } else {
-      next = next.map((entry) => (entry.id === choiceId ? { ...entry, needs: [step] } : entry));
-    }
+    if (index > 0) next = upsert(next, `bridge-${step.id}`, `Next, ${step.text.replace(/^\d+\.\s*/, "")}.`);
+    next = upsertChoice(next, step);
   }
-  if (state.summary && !next.some((entry) => entry.id === "summary")) next = [...next, { id: "summary", type: "assistant", text: "Sound good?" }];
+  if (state.bridging && state.bridgeFor && state.bridgeShown > 0) next = upsert(next, `bridge-${state.bridgeFor}`, state.bridge.slice(0, state.bridgeShown));
+  if (state.summary && state.closingShown > 0) next = upsert(next, "summary", state.closing.slice(0, state.closingShown));
   return next;
+}
+
+function upsert(entries: { id: string; type: string; text?: string; needs?: ChoiceNeed[] }[], id: string, text: string) {
+  if (!entries.some((entry) => entry.id === id)) return [...entries, { id, type: "assistant", text }];
+  return entries.map((entry) => (entry.id === id ? { ...entry, text } : entry));
+}
+
+function upsertChoice(entries: { id: string; type: string; text?: string; needs?: ChoiceNeed[] }[], step: ChoiceNeed) {
+  const id = `choice-${step.id}`;
+  if (!entries.some((entry) => entry.id === id)) return [...entries, { id, type: "choices", needs: [step] }];
+  return entries.map((entry) => (entry.id === id ? { ...entry, needs: [step] } : entry));
 }
 
 export function planNeeds(plan: Plan): { id: string; text: string }[] {

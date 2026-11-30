@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyPace, clauseLine, friendlyReply, initialPace, nextTokenEnd, noteConnection, paceForLog, presentationAt, PRELUDE_MS, revealAt, settlePace, singularName, splitClauses, stepHeadline, tickPace, WORD_MS } from "./automatia-guide";
+import { applyPace, beginBridge, choiceNeedsFromPlan, clauseLine, friendlyReply, initialPace, nextTokenEnd, noteConnection, paceForLog, presentationAt, PRELUDE_MS, revealAt, settlePace, singularName, splitClauses, stepHeadline, tickBridge, tickPace, WORD_MS } from "./automatia-guide";
 import { planConnect } from "./connect-flow";
 
 const PROMPT = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
@@ -13,12 +13,17 @@ test("a summary request names the captions, not the word last", () => {
     { id: "s3", kind: "action", tool: "GOOGLEDOCS_CREATE_DOCUMENT", title: "Create document", app: { name: "Google Docs", slug: "googledocs" } },
   ];
   const reply = friendlyReply({ request, steps });
-  assert.doesNotMatch(reply, /putting the last/i);
+  assert.doesNotMatch(reply, /putting the captions in a new Instagram|putting the last/i);
+  assert.match(reply, /getting your last 5 captions/i);
   assert.match(reply, /summarise your captions/i);
   assert.match(reply, /summary in a new Google Doc/i);
-  assert.equal(stepHeadline(steps[0]!, request, 0, steps), "1. Get your last 5 captions from Instagram");
+  assert.equal(stepHeadline(steps[0]!, request, 0, steps), "1. Get your last 5 Instagram captions");
   assert.equal(stepHeadline(steps[1]!, request, 1, steps), "2. Summarise the captions");
   assert.equal(stepHeadline(steps[2]!, request, 2, steps), "3. Create a new Google Doc with the summary");
+  assert.doesNotMatch(stepHeadline(steps[0]!, request, 0, steps), /Create a new Instagram/);
+  const needs = choiceNeedsFromPlan({ request, steps: steps.map((step) => ({ ...step, depends_on: [], args: {}, missing: [] })), links: [], status: "ready", assumptions: [], risks: [], ui: [] } as never);
+  assert.equal(needs[1]?.apps[0]?.builtIn, true);
+  assert.equal(needs.length, 3);
 });
 
 test("a trigger plus five actions keep their own words", () => {
@@ -62,7 +67,7 @@ test("a new message is not fully on screen at the start", () => {
   assert.equal(mid.cards, 0);
   const done = presentationAt(reply, 3, PRELUDE_MS + reply.length * WORD_MS + WORD_MS * 4);
   assert.equal(done.text, reply);
-  assert.ok(done.cards >= 1);
+  assert.equal(done.cards, 1);
   assert.equal(presentationAt(reply, 3, 0, true).text, reply);
 });
 
@@ -108,28 +113,26 @@ test("a new reply is partial at intermediate times and a restored one is whole",
   assert.equal(restoredLog.find((entry) => entry.id === "opening")?.text, reply);
 });
 
-test("a finished connection marks the card and reveals the next app", () => {
+test("a finished connection marks the card and does not reveal the next one yet", () => {
   const steps = [
-    { id: "s1", text: "grab your captions", apps: [{ slug: "instagram", name: "Instagram", connected: false }] },
-    { id: "s2", text: "put the captions in a new doc", apps: [{ slug: "googledocs", name: "Google Docs", connected: false }] },
+    { id: "s1", text: "1. Get your captions", apps: [{ slug: "instagram", name: "Instagram", connected: false }] },
+    { id: "s2", text: "2. Create a new Google Doc with the summary", apps: [{ slug: "googledocs", name: "Google Docs", connected: false }] },
   ];
   let state = initialPace("Hello there.", steps);
   while (state.shown < state.reply.length) state = tickPace(state);
-  assert.equal(state.visible, 1);
-  assert.equal(state.summary, false);
+  state = { ...state, visible: 1 };
   state = noteConnection(state, [{ slug: "instagram", name: "Instagram" }]);
   assert.equal(state.steps[0]?.apps[0]?.connected, true);
-  assert.equal(state.steps[0]?.picked, "instagram");
+  assert.equal(state.visible, 1);
+  assert.equal(state.summary, false);
+  state = beginBridge(state);
+  assert.equal(state.bridging, true);
+  assert.equal(state.visible, 1);
+  while (state.bridging) state = tickBridge(state);
   assert.equal(state.visible, 2);
-  const midway = applyPace([{ id: "opening", type: "assistant", text: "" }], state);
-  assert.equal(midway.some((entry) => entry.id === "choice-s1"), true);
-  assert.equal(midway.some((entry) => entry.id === "choice-s2"), true);
-  assert.equal(midway.some((entry) => entry.type === "assistant" && String(entry.text).includes("Instagram's already connected")), true);
-  state = noteConnection(state, [{ slug: "instagram", name: "Instagram" }, { slug: "googledocs", name: "Google Docs" }]);
-  assert.equal(state.summary, true);
-  const done = applyPace(midway, state);
-  assert.equal(done.filter((entry) => entry.id === "opening").length, 1);
-  assert.equal(done.some((entry) => entry.id === "summary" && entry.text === "Sound good?"), true);
+  const frames = applyPace([{ id: "opening", type: "assistant", text: "" }], state);
+  assert.equal(frames.filter((entry) => entry.type === "choices").length, 2);
+  assert.equal(frames.filter((entry) => entry.id === "opening").length, 1);
   assert.equal(singularName("Google Docs"), "Google Doc");
   assert.equal(nextTokenEnd("Oh nice there", 0), 2);
   const reduced = tickPace(initialPace("One two three", steps), { reducedMotion: true });

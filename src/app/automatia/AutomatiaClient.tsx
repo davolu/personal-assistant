@@ -6,7 +6,7 @@ import { readableError } from "@/lib/readable-error";
 import { isUtilityTool } from "@/lib/automatia-utilities";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { applyPace, applyPresentation, changedStepIds, choiceNeedsFromPlan, friendlyReply, noteConnection, paceForLog, planNeeds, PRELUDE_MS, runBlock, sensitiveLine, settlePace, stepReady, type PaceState } from "@/lib/automatia-guide";
+import { applyPace, applyPresentation, beginBridge, changedStepIds, choiceNeedsFromPlan, friendlyReply, noteConnection, paceForLog, planNeeds, PRELUDE_MS, runBlock, sensitiveLine, tickBridge, type PaceState } from "@/lib/automatia-guide";
 import { planConnect } from "@/lib/connect-flow";
 import { connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
@@ -800,7 +800,7 @@ export function AutomatiaClient() {
   if (pace && clock.current.reply !== pace.reply) clock.current = { reply: pace.reply, at: 0 };
   useEffect(() => {
     if (!pace || pace.instant) return;
-    if (pace.shown >= pace.reply.length && pace.visible >= pace.steps.length) return;
+    if (pace.shown >= pace.reply.length && pace.visible >= 1) return;
     if (!clock.current.at) clock.current.at = performance.now();
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
     const timer = window.setTimeout(() => {
@@ -823,13 +823,24 @@ export function AutomatiaClient() {
   useEffect(() => {
     if (!pace) return;
     setLog((entries) => applyPace(entries, pace) as typeof entries);
-    if (pace.summary && plan && plan.steps.every((step) => stepReady(step, plan.request ?? request, connections ?? []))) setShowRun(true);
+    if (pace.summary && pace.closing.length > 0 && pace.closingShown >= pace.closing.length) setShowRun(true);
   }, [pace]);
 
   useEffect(() => {
-    if (!pace || pace.summary || pace.visible < 1 || pace.shown < pace.reply.length) return;
-    const current = pace.steps[pace.visible - 1];
-    if (current && !current.picked && current.apps.some((app) => app.connected)) setPace(settlePace(pace, current.id));
+    if (!pace || pace.instant || pace.summary || pace.bridging || pace.visible < 1 || pace.shown < pace.reply.length) return;
+    const step = pace.steps[pace.visible - 1];
+    const app = step?.apps[0];
+    if (!step || step.picked || !app || (!app.builtIn && !app.connected)) return;
+    const timer = window.setTimeout(() => setPace((current) => (current ? beginBridge(current) : current)), 700);
+    return () => window.clearTimeout(timer);
+  }, [pace]);
+
+  useEffect(() => {
+    if (!pace) return;
+    const typing = (pace.bridging && pace.bridgeShown < pace.bridge.length) || (pace.summary && pace.closingShown < pace.closing.length);
+    if (!typing) return;
+    const timer = window.setTimeout(() => setPace((current) => (current ? tickBridge(current) : current)), 32);
+    return () => window.clearTimeout(timer);
   }, [pace]);
 
   async function pickNeed(id: string, slug: string, name: string) {
@@ -837,7 +848,7 @@ export function AutomatiaClient() {
       setNeeds((current) => current.map((item) => (item.id === id ? { ...item, picked: undefined } : item)));
       return;
     }
-    setPace((current) => (current ? settlePace(current, id) : current));
+    setPace((current) => (current ? beginBridge(current) : current));
     const next = (pace?.steps ?? needs).map((item) => (item.id === id ? { ...item, picked: slug } : item));
     setNeeds(next);
     if (!plan || next.some((item) => item.apps.length > 0 && !item.picked)) return;

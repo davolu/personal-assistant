@@ -422,7 +422,7 @@ export type ChatContext = {
   highlighted?: string[];
 };
 
-export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean }[]; picked?: string };
+export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean; builtIn?: boolean }[]; picked?: string };
 
 export type PlanApp = { slug: string; name: string; logo: string | null };
 
@@ -1002,7 +1002,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
   const gate = !hasChoices && plan && !cancelled && !blocksSteps(plan) ? connectFrameForRun(plan, context?.connections) : null;
   const alreadyConnectedPrompt = frames.some((frame) => frame.type === "connect");
   const showGate = Boolean(gate) && !alreadyConnectedPrompt && context?.stage !== "run" && context?.stage !== "done" && context?.stage !== "fix";
-  if (showGate && gate) frames.push(gate);
+  if (showGate && gate && context?.stage !== "choose") frames.push(gate);
   else if (!hasChoices && plan && !active && !cancelled && !blocksSteps(plan) && !holdCard) frames.push({ type: "action" });
   else if (!hasChoices && plan && !active && !cancelled && !blocksSteps(plan) && (context?.stage === "confirm" || context?.approving) && !showGate) frames.push({ type: "approve" });
   frames.push(...runs);
