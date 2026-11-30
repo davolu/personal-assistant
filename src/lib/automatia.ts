@@ -420,6 +420,8 @@ export type ChatContext = {
   streaming?: boolean;
   thinking?: boolean;
   highlighted?: string[];
+  /** A card button failed. The thread shows this with a Retry control. */
+  cardError?: string;
 };
 
 export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean; builtIn?: boolean }[]; picked?: string };
@@ -451,7 +453,7 @@ export type ChatFrame =
   | { type: "followup" }
   | { type: "gap"; ask: FieldAsk }
   | { type: "fix"; ask: FieldAsk }
-  | { type: "error"; text: string }
+  | { type: "error"; text: string; retry?: boolean }
   | { type: "note"; text: string }
   | { type: "typing" };
 
@@ -1009,6 +1011,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
   if (context?.fix) frames.push({ type: "fix", ask: context.fix });
   else if (context?.gap && !showGate && !waitingToConnect) frames.push({ type: "gap", ask: context.gap });
   if (context?.stage === "done") frames.push({ type: "followup" });
+  if (context?.cardError) frames.push({ type: "error", text: context.cardError, retry: true });
   if (loading && !context?.stepRunning) frames.push({ type: "typing" });
   return frames;
 }

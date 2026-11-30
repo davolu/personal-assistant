@@ -6,7 +6,7 @@ import { readableError } from "@/lib/readable-error";
 import { isUtilityTool } from "@/lib/automatia-utilities";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { applyPace, applyPresentation, beginBridge, changedStepIds, choiceNeedsFromPlan, friendlyReply, noteConnection, paceForLog, planNeeds, PRELUDE_MS, runBlock, sensitiveLine, tickBridge, type PaceState } from "@/lib/automatia-guide";
+import { acceptStep, applyPace, applyPresentation, beginBridge, changedStepIds, choiceNeedsFromPlan, friendlyReply, noteConnection, paceForLog, planNeeds, PRELUDE_MS, runBlock, sensitiveLine, tickBridge, type PaceState } from "@/lib/automatia-guide";
 import { planConnect } from "@/lib/connect-flow";
 import { connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
@@ -48,12 +48,14 @@ export function AutomatiaClient() {
   const [needs, setNeeds] = useState<{ id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean }[]; picked?: string }[]>([]);
   const [pace, setPace] = useState<PaceState | null>(null);
   const [showRun, setShowRun] = useState(false);
+  const [cardError, setCardError] = useState("");
   const [highlight, setHighlight] = useState<string[]>([]);
   const outputsRef = useRef<Record<string, unknown>>({});
   const [stepRunning, setStepRunning] = useState(false);
   const [connections, setConnections] = useState<AppConnection[] | null>(null);
   const [returnedApp, setReturnedApp] = useState("");
   const requestRef = useRef("");
+  const lastCard = useRef<{ kind: "accept" | "connect" | "change" | "preview" | "run"; id?: string; slug?: string; name?: string; app?: PlanApp; ids?: string[] } | null>(null);
   const stageRef = useRef(stage);
   stageRef.current = stage;
   const generation = useRef(0);
@@ -300,8 +302,12 @@ export function AutomatiaClient() {
     setApproving(true);
   }
 
-  async function runApproved(approvedIds: string[], startAt?: string, fillOverride?: { stepId: string; field: string; value: string; display: string }[], preview = false) {
-    if (!plan || busy) return;
+  async function runApproved(approvedIds: string[], startAt?: string, fillOverride?: { stepId: string; field: string; value: string; display: string }[], preview = false): Promise<boolean> {
+    if (!plan || busy) {
+      setCardError(preview ? "I couldn't preview that." : "I couldn't start the run.");
+      return false;
+    }
+    setCardError("");
     const usedFills = fillOverride ?? fills;
     const token = ++generation.current;
     setApproving(false);
@@ -340,7 +346,7 @@ export function AutomatiaClient() {
       setActionBusy(false);
       setWaitKind(null);
       setStepRunning(false);
-      return;
+      return false;
     }
     if (!response.ok || !response.body) {
       const data = (await response.json().catch(() => null)) as { error?: unknown; field?: unknown; step_id?: unknown } | null;
@@ -350,11 +356,11 @@ export function AutomatiaClient() {
         const step = plan.steps.find((item) => item.id === data.step_id);
         setFix({ stepId: data.step_id, field: data.field, label: askForField(data.field, step?.app?.name || "that app"), pick: true, appName: step?.app?.name || "that app", appSlug: step?.app?.slug || "", logo: null });
         setStage("fix");
-        return;
+        return true;
       }
       setStage("fix");
-      pushNote("error", readableError(data, "That didn't run. Nothing was changed."));
-      return;
+      setCardError(readableError(data, "That didn't run. Nothing was changed."));
+      return false;
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -394,7 +400,10 @@ export function AutomatiaClient() {
       setWaitKind(null);
       setStepRunning(false);
       if (finished && !failed) setStage("done");
+      if (failed) setCardError("That didn't finish. Nothing else was changed.");
+      return !failed;
     }
+    return false;
   }
 
   function cancelPlan() {
@@ -432,11 +441,15 @@ export function AutomatiaClient() {
     setPhase({ name: "ready", plan: { ...current, session_id: undefined }, request, editing: false, notice: "That chat expired. Describe it again." });
   }
 
-  async function openSwap(stepId: string) {
-    if (!plan || busy) return;
+  async function openSwap(stepId: string): Promise<boolean> {
+    if (!plan || busy) {
+      setCardError("I couldn't open a different action.");
+      return false;
+    }
+    setCardError("");
     if (swapFor === stepId) {
       setSwapFor(null);
-      return;
+      return true;
     }
     const token = generation.current;
     setSwapFor(stepId);
@@ -447,20 +460,24 @@ export function AutomatiaClient() {
     const result = await callSwap({ action: "swap", session_id: plan.session_id, step: stepId }, request);
     if (generation.current !== token) {
       setSwapBusy(false);
-      return;
+      return false;
     }
     setSwapBusy(false);
     if (!result.ok) {
-      setSwapError(readableError(result.data, "Could not load other actions."));
-      return;
+      const message = readableError(result.data, "Could not load other actions.");
+      setSwapError(message);
+      setCardError(message);
+      return false;
     }
     const list = asSwapList(result.data);
     if (!list) {
       setSwapError("Could not load other actions.");
-      return;
+      setCardError("Could not load other actions.");
+      return false;
     }
     if (list.session_id) rememberSession(list.session_id);
     setSwapList(list);
+    return true;
   }
 
   async function searchSwap(event: FormEvent) {
@@ -654,12 +671,12 @@ export function AutomatiaClient() {
     };
   }, [plan]);
 
-  async function connectApp(app: PlanApp) {
+  async function connectApp(app: PlanApp): Promise<boolean> {
     const known = (connections ?? []).find((item) => item.slug === app.slug || item.name === app.name);
     const early = planConnect({ signedOut: known?.status === "signedout", status: known?.status === "signedout" ? 401 : 0, slug: app.slug });
     if (early.signIn && !early.openBlank) {
       window.location.assign(early.signIn);
-      return;
+      return true;
     }
     const tab = early.openBlank || known?.status !== "signedout" ? window.open("about:blank", "_blank") : null;
     setConnections((current) => mergeConnection(current, app, "pending"));
@@ -674,24 +691,25 @@ export function AutomatiaClient() {
       tab?.close();
       setConnections((current) => mergeConnection(current, app, "signedout"));
       window.location.assign(decision.signIn);
-      return;
+      return true;
     }
     if (data?.status === "secret") {
       tab?.close();
       const fields = (data.fields ?? []).flatMap((field) => (field.name && field.label ? [{ name: field.name, label: field.label }] : []));
       setConnections((current) => mergeConnection(current, app, "secret", fields));
-      return;
+      return true;
     }
     if (data?.status === "unavailable") {
       tab?.close();
       const alternatives = (data.alternatives ?? []).flatMap((item) => (item.slug && item.name ? [{ slug: item.slug, name: item.name }] : []));
       setConnections((current) => mergeConnection(current, app, "unavailable", [], alternatives));
-      return;
+      return true;
     }
     if (data?.status === "connected") {
       tab?.close();
+      setCardError("");
       setConnections((current) => mergeConnection(current, app, "connected"));
-      return;
+      return true;
     }
     if (data?.url && isComposioConnectUrl(data.url)) {
       if (tab) {
@@ -700,11 +718,12 @@ export function AutomatiaClient() {
       } else {
         window.location.assign(data.url);
       }
-      return;
+      return true;
     }
     tab?.close();
     setConnections((current) => mergeConnection(current, app, "needed"));
-    if (decision.retry) pushNote("error", "I couldn't open the connection. Try again.");
+    setCardError("I couldn't open the connection.");
+    return false;
   }
 
   async function submitSecret(app: PlanApp, values: Record<string, string>) {
@@ -786,12 +805,17 @@ export function AutomatiaClient() {
 
   useEffect(() => {
     if (!plan || pace) return;
-    const opening = log.find((entry): entry is Extract<ChatLogEntry, { type: "assistant" }> => entry.id === "opening" && entry.type === "assistant");
-    if (!opening) return;
-    const restored = opening.text.trim().length > 0;
-    if (restored && stage !== "choose") return;
+    const spoken = log.some((entry) => entry.type === "assistant" && entry.text.trim().length > 0);
+    const hasCard = log.some((entry) => entry.type === "choices" && entry.needs.length > 0);
+    const opening = log.some((entry) => entry.id === "opening" && entry.type === "assistant");
+    if (!opening && !spoken && !hasCard) return;
+    if (hasCard && stage !== "choose") {
+      setStage("choose");
+      return;
+    }
+    if (spoken && !hasCard && stage !== "choose") return;
     const signedOut = (connections ?? []).some((item) => item.status === "signedout");
-    const steps = stage === "choose" ? choiceNeedsFromPlan(plan, signedOut) : [];
+    const steps = stage === "choose" || hasCard ? choiceNeedsFromPlan(plan, signedOut) : [];
     const reply = friendlyReply({ request: plan.request, steps: plan.steps });
     setPace(paceForLog(reply, steps, log));
   }, [stage, plan, pace, connections, log]);
@@ -843,15 +867,32 @@ export function AutomatiaClient() {
     return () => window.clearTimeout(timer);
   }, [pace]);
 
-  async function pickNeed(id: string, slug: string, name: string) {
+  async function pickNeed(id: string, slug: string, name: string): Promise<boolean> {
+    setCardError("");
     if (!slug) {
       setNeeds((current) => current.map((item) => (item.id === id ? { ...item, picked: undefined } : item)));
-      return;
+      return false;
     }
-    setPace((current) => (current ? beginBridge(current) : current));
-    const next = (pace?.steps ?? needs).map((item) => (item.id === id ? { ...item, picked: slug } : item));
+    if (!plan) {
+      setCardError("I couldn't move past that step.");
+      return false;
+    }
+    const signedOut = (connections ?? []).some((item) => item.status === "signedout");
+    const fromPlan = choiceNeedsFromPlan(plan, signedOut);
+    const fromLog = log.flatMap((entry) => (entry.type === "choices" ? entry.needs : []));
+    const known = pace?.steps.length ? pace.steps : fromPlan.length ? fromPlan : fromLog;
+    const steps = known.some((item) => item.id === id) ? known : [...known, ...fromLog.filter((item) => item.id === id)];
+    const reply = friendlyReply({ request: plan.request, steps: plan.steps });
+    const base = pace ?? paceForLog(reply, steps, log);
+    const result = acceptStep({ ...base, steps }, id);
+    if (!result.ok) {
+      setCardError("I couldn't move past that step.");
+      return false;
+    }
+    setPace(result.state);
+    const next = result.state.steps;
     setNeeds(next);
-    if (!plan || next.some((item) => item.apps.length > 0 && !item.picked)) return;
+    if (next.some((item) => item.apps.length > 0 && !item.picked)) return true;
     let updated = plan;
     for (const item of next) {
       if (!item.picked) continue;
@@ -868,6 +909,7 @@ export function AutomatiaClient() {
       };
     }
     setPhase({ name: "ready", plan: updated, request, editing: false, notice: "" });
+    return true;
   }
 
   useEffect(() => {
@@ -964,6 +1006,7 @@ export function AutomatiaClient() {
     thinking: Boolean(pace && !pace.instant && pace.shown === 0 && pace.reply.length > 0),
     highlighted: highlight,
     runBlock: plan ? runBlock(plan.steps.map((step) => ({ ...step, missing: step.missing.filter((field) => !fills.some((fill) => fill.stepId === step.id && fill.field === field)) }))) : "",
+    cardError,
   };
 
   return (
@@ -982,15 +1025,22 @@ export function AutomatiaClient() {
         query: swapQuery,
         busy: swapBusy,
         error: swapError,
-        onOpen: (id) => void openSwap(id),
+        onOpen: (id) => {
+          lastCard.current = { kind: "change", id };
+          return openSwap(id);
+        },
         onQuery: setSwapQuery,
         onSearch: searchSwap,
         onChoose: (tool) => void chooseTool(tool),
         onRemove: (index) => void runWorkflow("remove", { index }),
         onAdd: (index, text) => void runWorkflow("add", { index: index + 1, text }),
         onPreview: () => {
-          if (!plan) return;
+          if (!plan) {
+            setCardError("I couldn't preview that.");
+            return;
+          }
           const ids = plan.steps.filter((step) => step.tool && (isUtilityTool(step.tool) || classifyEffect(step.tool) === "read")).map((step) => step.id);
+          lastCard.current = { kind: "preview", ids };
           void runApproved(ids, undefined, undefined, true);
         },
         onSave: () => pushNote("note", "I'll keep this as an automation."),
@@ -1002,15 +1052,33 @@ export function AutomatiaClient() {
       onAnswer={(question, value, display, silent) => void submitAnswer(question, value, display, silent)}
       onOptional={(stepId, field, value) => void submitOptional(stepId, field, value)}
       onReview={reviewRun}
-      onRun={(ids) => void runApproved(ids)}
+      onRun={(ids) => {
+        lastCard.current = { kind: "run", ids };
+        return runApproved(ids);
+      }}
       onCloseReview={() => setApproving(false)}
       onCancel={cancelPlan}
       onReset={resetPlan}
       onExample={() => setDraft(EXAMPLE)}
       onAcceptOffer={() => void runWorkflow("accept")}
       onCancelOffer={() => void runWorkflow("cancel")}
-      onPickNeed={(id, slug, name) => void pickNeed(id, slug, name)}
-      onConnect={(app) => void connectApp(app)}
+      onPickNeed={(id, slug, name) => {
+        lastCard.current = { kind: "accept", id, slug, name };
+        return pickNeed(id, slug, name);
+      }}
+      onConnect={(app) => {
+        lastCard.current = { kind: "connect", app };
+        return connectApp(app);
+      }}
+      onRetryCard={() => {
+        const last = lastCard.current;
+        if (!last) return;
+        if (last.kind === "accept" && last.id) void pickNeed(last.id, last.slug ?? "chosen", last.name ?? "this");
+        if (last.kind === "connect" && last.app) void connectApp(last.app);
+        if (last.kind === "change" && last.id) void openSwap(last.id);
+        if (last.kind === "preview") void runApproved(last.ids ?? [], undefined, undefined, true);
+        if (last.kind === "run") void runApproved(last.ids ?? []);
+      }}
       onSecret={(app, values) => void submitSecret(app, values)}
       onGap={(value, display) => void answerGap(value, display)}
       onFix={(value, display) => void answerFix(value, display)}

@@ -105,6 +105,7 @@ export function ChatView({
   onFix,
   onAgain,
   onUtilityMode,
+  onRetryCard,
 }: {
   log: ChatLogEntry[];
   plan: Plan | null;
@@ -122,22 +123,25 @@ export function ChatView({
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string, silent?: boolean) => void;
   onOptional: (stepId: string, field: string, value: string | number | boolean | Record<string, string | number | boolean>) => void;
   onReview: () => void;
-  onRun: (approvedIds: string[]) => void;
+  onRun: (approvedIds: string[]) => void | Promise<boolean>;
   onCloseReview: () => void;
   onCancel: () => void;
   onReset: () => void;
   onExample: () => void;
   onAcceptOffer: () => void;
   onCancelOffer: () => void;
-  onConnect: (app: PlanApp) => void;
-  onPickNeed?: (id: string, slug: string, name: string) => void;
+  onConnect: (app: PlanApp) => void | Promise<boolean>;
+  onPickNeed?: (id: string, slug: string, name: string) => void | Promise<boolean>;
   onSecret: (app: PlanApp, values: Record<string, string>) => void;
   onGap: (value: string, display: string) => void;
   onFix: (value: string, display: string) => void;
   onAgain: () => void;
   onUtilityMode?: (stepId: string, mode: string) => void;
+  onRetryCard?: () => void;
 }) {
   const [openStep, setOpenStep] = useState<string | null>(null);
+  const [launch, setLaunch] = useState<"preview" | "run" | null>(null);
+  const wasLoading = useRef(false);
   const threadRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const frames = chatFrames(log, plan, loading, context);
@@ -147,6 +151,12 @@ export function ChatView({
   useEffect(() => {
     if (openStep && plan && !stepDetail(plan, openStep)) setOpenStep(null);
   }, [openStep, plan]);
+
+  useEffect(() => {
+    if (context?.cardError) setLaunch(null);
+    if (wasLoading.current && !loading) setLaunch(null);
+    wasLoading.current = loading;
+  }, [context?.cardError, loading]);
 
   useEffect(() => {
     const node = threadRef.current;
@@ -206,9 +216,9 @@ export function ChatView({
                 )}
                 {context?.showRun && index === frames.reduce((found, item, itemIndex) => (item.type === "assistant" ? itemIndex : found), -1) && plan && (
                   <div className="flex flex-wrap gap-2">
-                    <button type="button" className="btn-ghost" disabled={loading} onClick={() => swap.onPreview?.()}>Preview</button>
-                    <button type="button" className="btn-ink self-start disabled:opacity-60" disabled={loading} onClick={() => onRun(approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id))}>
-                      Run
+                    <button type="button" className="btn-ghost" aria-busy={launch === "preview"} disabled={loading} onClick={() => { setLaunch("preview"); swap.onPreview?.(); }}>{launch === "preview" ? "Working…" : "Preview"}</button>
+                    <button type="button" className="btn-ink self-start disabled:opacity-60" aria-busy={launch === "run"} disabled={loading} onClick={() => { setLaunch("run"); void onRun(approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id)); }}>
+                      {launch === "run" ? "Working…" : "Run"}
                     </button>
                   </div>
                 )}
@@ -228,7 +238,7 @@ export function ChatView({
           if (frame.type === "choices") {
             return (
               <div key={frame.key} data-choice-cards className="flex flex-col gap-2">
-                <ChoiceCards needs={frame.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name)} onConnect={onConnect} onChange={(id) => { setOpenStep(id); swap.onOpen(id); }} />
+                <ChoiceCards needs={frame.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name) ?? false} onConnect={onConnect} onChange={(id) => { if (!plan || !stepDetail(plan, id)) return false; setOpenStep(id); void swap.onOpen(id); return true; }} />
               </div>
             );
           }
@@ -239,7 +249,7 @@ export function ChatView({
             return <QuestionBubble key={frame.key} question={frame.question} plan={plan} disabled={loading || frame.locked} onAnswer={onAnswer} onReconnect={onConnect} />;
           }
           if (frame.type === "change") return <ChangeBubble key={`change-${index}`} text={frame.text} />;
-          if (frame.type === "error") return <ErrorBubble key={`error-${index}`} text={frame.text} />;
+          if (frame.type === "error") return <ErrorBubble key={`error-${index}`} text={frame.text} onRetry={frame.retry ? onRetryCard : undefined} />;
           if (frame.type === "note") return <NoteBubble key={`note-${index}`} text={frame.text} />;
           if (frame.type === "progress") return <ProgressBubble key={`progress-${index}`} text={frame.text} status={frame.status} items={frame.items} link={frame.link} onRetry={frame.status === "failed" ? onAgain : undefined} />;
           if ((frame.type === "action" || frame.type === "approve") && plan) {
@@ -927,7 +937,10 @@ function BooleanAnswer({ disabled, onCommit }: { disabled: boolean; onCommit: (v
   );
 }
 
-function ChoiceCards({ needs, disabled, onPick, onConnect, onChange }: { needs: NonNullable<ChatContext["needs"]>; disabled: boolean; onPick: (id: string, slug: string, name: string) => void; onConnect: (app: PlanApp) => void; onChange: (id: string) => void }) {
+function ChoiceCards({ needs, disabled, onPick, onConnect, onChange }: { needs: NonNullable<ChatContext["needs"]>; disabled: boolean; onPick: (id: string, slug: string, name: string) => void | boolean | Promise<boolean | void>; onConnect: (app: PlanApp) => void | Promise<boolean>; onChange: (id: string) => boolean }) {
+  const [pressed, setPressed] = useState<string | null>(null);
+  const [changing, setChanging] = useState<string | null>(null);
+  const [linking, setLinking] = useState<string | null>(null);
   return (
     <div className="flex flex-col gap-3">
       {needs.map((need) => (
@@ -937,22 +950,31 @@ function ChoiceCards({ needs, disabled, onPick, onConnect, onChange }: { needs: 
             {need.apps.map((app) => {
               if (app.builtIn) return <span key={app.slug} data-choice={app.slug} className="inline-flex min-h-11 items-center rounded-2xl bg-ground px-3 text-sm font-semibold">Built-in ✓</span>;
               if (app.connected || need.picked === app.slug) return <span key={app.slug} data-choice={app.slug} aria-pressed="true" className="inline-flex min-h-11 items-center rounded-2xl bg-ground px-3 text-sm font-semibold">{app.name} ✓</span>;
+              const busy = linking === app.slug;
               return (
-                <button key={app.slug} type="button" data-choice={app.slug} className="min-h-11 rounded-2xl bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => {
+                <button key={app.slug} type="button" data-choice={app.slug} aria-busy={busy} className="min-h-11 rounded-2xl bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled || busy} onClick={() => {
                   if (app.signedOut) {
                     const next = planConnect({ signedOut: true, status: 401, slug: app.slug }).signIn;
                     if (next) window.location.assign(next);
                     return;
                   }
-                  onConnect({ slug: app.slug, name: app.name, logo: null });
+                  setLinking(app.slug);
+                  void Promise.resolve(onConnect({ slug: app.slug, name: app.name, logo: null })).then((ok) => {
+                    if (ok === false) setLinking((current) => (current === app.slug ? null : current));
+                  }).catch(() => setLinking((current) => (current === app.slug ? null : current)));
                 }}>
-                  {app.name}
-                  {app.signedOut ? " · Sign in" : " · Connect"}
+                  {busy ? "Connecting…" : app.name}
+                  {busy ? "" : app.signedOut ? " · Sign in" : " · Connect"}
                 </button>
               );
             })}
-            <button type="button" className="btn-ghost" disabled={disabled} onClick={() => onChange(need.id)}>Change</button>
-            <button type="button" className="btn-ink" disabled={disabled} onClick={() => onPick(need.id, need.apps[0]?.slug ?? "chosen", need.apps[0]?.name ?? "this")}>Looks good</button>
+            <button type="button" className="btn-ghost" aria-busy={changing === need.id} disabled={disabled} onClick={() => { setChanging(need.id); if (!onChange(need.id)) setChanging(null); }}>{changing === need.id ? "Opening…" : "Change"}</button>
+            <button type="button" className="btn-ink" aria-busy={pressed === need.id && !need.picked} aria-pressed={pressed === need.id || Boolean(need.picked)} disabled={disabled} onClick={() => {
+              setPressed(need.id);
+              void Promise.resolve(onPick(need.id, need.apps[0]?.slug ?? "chosen", need.apps[0]?.name ?? "this")).then((ok) => {
+                if (ok === false) setPressed((current) => (current === need.id ? null : current));
+              }).catch(() => setPressed((current) => (current === need.id ? null : current)));
+            }}>{pressed === need.id || need.picked ? "Got it" : "Looks good"}</button>
           </div>
         </div>
       ))}
