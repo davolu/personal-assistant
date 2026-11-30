@@ -27,11 +27,59 @@ export function looksTechnical(text: string): boolean {
   return TECHNICAL.test(text);
 }
 
-const NOUN_STOP = new Set(["save", "saved", "get", "got", "grab", "latest", "the", "and", "for", "with", "from", "into", "your", "that", "this", "new", "put", "add", "make", "check", "send", "post", "share", "write", "please", "just", "then", "will", "start", "whenever", "when", "every", "time", "arrives", "attached"]);
+const NOUN_STOP = new Set(["save", "saved", "get", "got", "grab", "latest", "last", "next", "first", "only", "recent", "newest", "oldest", "summarise", "summarize", "summary", "the", "and", "for", "with", "from", "into", "your", "that", "this", "new", "put", "add", "make", "check", "send", "post", "share", "write", "please", "just", "then", "will", "start", "whenever", "when", "every", "time", "arrives", "attached"]);
 
 export function requestNouns(request: string, appNames: string[] = []): string[] {
   const app = new Set(appNames.flatMap((name) => name.toLowerCase().split(/[^a-z0-9]+/)).filter((word) => word.length > 2));
   return [...new Set(request.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 3 && !NOUN_STOP.has(word) && !app.has(word) && !looksTechnical(word)))];
+}
+
+function phraseStep(step: GuideStep, request: string, appNames: string[], earlier: GuideStep[]): { by: string; next: string } {
+  const object = requestNouns(request, appNames)[0] || "that";
+  const place = singularName(step.app?.name?.trim() || "place");
+  if (/summar/i.test(step.tool ?? "")) return { by: `summarising your ${object}`, next: `summarise your ${object}` };
+  if (!isReadStep(step) && earlier.some((item) => /summar/i.test(item.tool ?? ""))) return { by: `putting the summary in a new ${place}`, next: `put the summary in a new ${place}` };
+  return spokenAction(request, step.app?.name?.trim() ?? "", isReadStep(step), appNames);
+}
+
+export function stepReady(step: { tool?: string | null; missing?: string[]; app?: { slug?: string; name?: string } | null }, request: string, connections: { slug: string; name: string; status: string }[]): boolean {
+  const asked = step.missing ?? [];
+  const recent = /\b(?:last|latest|first|recent|newest)\s+\d{1,2}\b/i.test(request);
+  if (asked.some((field) => !/id$/i.test(field) || !recent)) return false;
+  if (!step.app?.slug || step.app.slug === "utility" || step.tool?.startsWith("UTILITY_")) return true;
+  const link = connections.find((item) => item.slug === step.app?.slug || item.name === step.app?.name);
+  return !link || link.status === "connected";
+}
+
+export function changedStepIds(before: { id: string; tool?: string | null; title?: string }[], after: { id: string; tool?: string | null; title?: string }[]): string[] {
+  return after.flatMap((step) => {
+    const previous = before.find((item) => item.id === step.id);
+    if (!previous || previous.tool !== step.tool || previous.title !== step.title) return [step.id];
+    return [];
+  });
+}
+
+function sharedObject(request: string, steps: GuideStep[]): string {
+  return requestNouns(request, steps.map((step) => step.app?.name?.trim() ?? ""))[0] || "that";
+}
+
+export function stepFlow(step: GuideStep, request: string, index: number, steps: GuideStep[]): { input: string; output: string } {
+  const object = sharedObject(request, steps);
+  if (/summar/i.test(step.tool ?? "")) return { input: `the ${object}`, output: "a short version" };
+  if (isReadStep(step)) return { input: "your account", output: `the ${object}` };
+  const carried = steps.slice(0, index).some((item) => /summar/i.test(item.tool ?? ""));
+  return { input: carried ? "the summary" : `the ${object}`, output: `a new ${singularName(step.app?.name?.trim() || "document")}` };
+}
+
+export function stepHeadline(step: GuideStep, request: string, index: number, steps: GuideStep[]): string {
+  const object = sharedObject(request, steps);
+  const count = request.match(/\b(?:last|latest|first|recent|newest)\s+(\d{1,2})\b/i)?.[1];
+  const app = step.app?.name?.trim() || "";
+  const number = `${index + 1}. `;
+  if (/summar/i.test(step.tool ?? "")) return `${number}Summarise the ${object}`;
+  if (isReadStep(step)) return `${number}Get your ${count ? `last ${count} ` : ""}${object}${app ? ` from ${app}` : ""}`;
+  const carried = steps.slice(0, index).some((item) => /summar/i.test(item.tool ?? ""));
+  return `${number}Create a new ${singularName(app || "document")} with the ${carried ? "summary" : object}`;
 }
 
 export function spokenAction(request: string, appName: string, read: boolean, appNames: string[] = []): { by: string; next: string } {
@@ -59,7 +107,7 @@ export function friendlyReply(input: { request?: string; steps: GuideStep[]; cho
   const request = input.request ?? "";
   const clauses = splitClauses(request);
   const appNames = work.map((step) => step.app?.name?.trim() ?? "").filter(Boolean);
-  const actions = work.map((step) => spokenAction(request, step.app?.name?.trim() ?? "", isReadStep(step), appNames));
+  const actions = work.map((step, index) => phraseStep(step, request, appNames, work.slice(0, index)));
   let body = actions.length === 0 ? "I'll take care of it." : actions.length === 1 ? `I'll start by ${actions[0]?.by}.` : `I'll start by ${actions[0]?.by}, then I'll ${actions.slice(1).map((item) => item.next).join(", then I'll ")}.`;
   if (clauses.length > 1) {
     const bits = clauses.map(clauseLine);
@@ -127,11 +175,11 @@ export function choiceNeedsFromPlan(plan: Plan, signedOut = false): ChoiceNeed[]
     const name = appInClause(clause.text, step?.app?.name);
     cards.push(card(step?.id || `step-${index + 1}`, clauseLine(clause), name, step?.app?.slug, signedOut));
   });
-  if (cards.length > 0) return cards.filter((item) => item.apps.length > 0 || item.text);
-  return steps.flatMap((step) => {
+  if (cards.length > 0 && cards.length === steps.length) return cards.filter((item) => item.apps.length > 0 || item.text);
+  return steps.flatMap((step, index) => {
     const name = step.app?.name?.trim();
     if (!name) return [];
-    return [card(step.id, capabilityLine(step, plan.request ?? ""), name, step.app?.slug, signedOut)];
+    return [card(step.id, stepHeadline(step, plan.request ?? "", index, steps), name, step.app?.slug, signedOut)];
   });
 }
 
@@ -146,6 +194,7 @@ export type PaceState = {
   steps: ChoiceNeed[];
   visible: number;
   summary: boolean;
+  instant?: boolean;
 };
 
 export function initialPace(reply: string, steps: ChoiceNeed[]): PaceState {
@@ -154,6 +203,39 @@ export function initialPace(reply: string, steps: ChoiceNeed[]): PaceState {
 
 /** One word of the reply. Fast enough to feel typed, slow enough to read. */
 export const WORD_MS = 32;
+/** Three bouncing dots before the first word, in the same range as a chat app. */
+export const PRELUDE_MS = 560;
+/** Each card waits this long after the one before it. */
+export const CARD_MS = 240;
+
+export type Presentation = { text: string; dots: boolean; cards: number };
+
+/** What a new reply shows at a moment. At 0ms the full text is never on screen. */
+export function presentationAt(reply: string, cardCount: number, elapsedMs: number, reducedMotion = false): Presentation {
+  if (reducedMotion) return { text: reply, dots: false, cards: cardCount };
+  if (elapsedMs < PRELUDE_MS) return { text: "", dots: true, cards: 0 };
+  const typed = revealAt(reply, elapsedMs - PRELUDE_MS);
+  if (typed.length < reply.length) return { text: typed, dots: false, cards: 0 };
+  const after = elapsedMs - PRELUDE_MS - wordTicks(reply) * WORD_MS;
+  if (after < CARD_MS) return { text: reply, dots: false, cards: 0 };
+  return { text: reply, dots: false, cards: Math.min(cardCount, Math.floor(after / CARD_MS)) };
+}
+
+export function applyPresentation(state: PaceState, elapsedMs: number, reducedMotion = false): PaceState {
+  if (state.instant) return state;
+  const view = presentationAt(state.reply, state.steps.length, elapsedMs, reducedMotion);
+  return { ...state, shown: view.text.length, visible: Math.min(state.steps.length, view.cards) };
+}
+
+function wordTicks(reply: string): number {
+  let shown = 0;
+  let ticks = 0;
+  while (shown < reply.length) {
+    shown = nextTokenEnd(reply, shown);
+    ticks += 1;
+  }
+  return ticks;
+}
 
 /**
  * A brand-new reply starts blank. The chat inserts an opening row with an empty
@@ -165,7 +247,7 @@ export function paceForLog(reply: string, steps: ChoiceNeed[], log: { id?: strin
   const restored = Boolean(opening && (opening.text ?? "").trim().length > 0);
   const base = initialPace(reply, steps);
   if (!restored) return base;
-  return { ...base, shown: reply.length, visible: steps.length > 0 ? 1 : 0 };
+  return { ...base, shown: reply.length, visible: steps.length, summary: false, instant: true };
 }
 
 /** The reply as it would look after `elapsedMs`, one word per WORD_MS. Reduced motion shows it all. */

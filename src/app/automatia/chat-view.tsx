@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { SUPPORTED_TOOLKITS, toolkitComposioSlug, toolkitLogo } from "@/lib/toolkits";
-import { emptyPickerLine, failureNext } from "@/lib/automatia-guide";
+import { emptyPickerLine, failureNext, stepFlow, stepHeadline, stepReady } from "@/lib/automatia-guide";
 import { planConnect } from "@/lib/connect-flow";
 import { approvalRowsFromPlan, askForField, confirmLine, contentChip, idFromLink, isEnumField, isIdField, isSelfField, namedLogin } from "@/lib/automatia-live";
 import {
@@ -37,6 +37,7 @@ import {
   riskyNote,
   unavailableLine,
   wantsPicker,
+  type AppConnection,
   type AppSuggestion,
   type ChatContext,
   type ChatLogEntry,
@@ -68,6 +69,10 @@ type SwapProps = {
   onQuery: (value: string) => void;
   onSearch: (event: FormEvent) => void;
   onChoose: (tool: string) => void;
+  onRemove?: (index: number) => void;
+  onAdd?: (index: number, text: string) => void;
+  onPreview?: () => void;
+  onSave?: () => void;
 };
 
 export function ChatView({
@@ -149,7 +154,7 @@ export function ChatView({
     if (!node) return;
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     node.scrollTo({ top: node.scrollHeight, behavior: reduce ? "auto" : "smooth" });
-  }, [frames.length, loading, plan?.session_id]);
+  }, [frames.length, loading, plan?.session_id, frames.reduce((total, frame) => total + (frame.type === "assistant" ? frame.text.length : 0), 0)]);
 
   useEffect(() => {
     const thread = threadRef.current;
@@ -194,7 +199,7 @@ export function ChatView({
           if (frame.type === "assistant") {
             return (
               <div key={`assistant-${index}`} className={`flex flex-col gap-2 ${BUBBLE}`}>
-                <Speech text={frame.text} caret={Boolean(context?.streaming) && index === frames.findIndex((item) => item.type === "assistant")} />
+                <Speech text={frame.text} caret={Boolean(context?.streaming) && frame.text.length > 0 && index === frames.findIndex((item) => item.type === "assistant")} dots={Boolean(context?.thinking) && frame.text.length === 0 && index === frames.findIndex((item) => item.type === "assistant")} />
                 {index === frames.findIndex((item) => item.type === "assistant") && plan && plan.steps.length > 0 && (
                   <button type="button" className="self-start text-sm font-semibold text-accent-dark" onClick={() => setOpenStep(plan.steps[0]?.id || null)}>
                     Details
@@ -245,6 +250,7 @@ export function ChatView({
               <div key="followup" className="flex flex-wrap gap-2">
                 <button type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink" onClick={onAgain}>Run again</button>
                 <button type="button" className="min-h-11 rounded-full bg-panel px-3 text-sm font-semibold ring-1 ring-line" onClick={onReset}>New chat</button>
+                <button type="button" className="min-h-11 rounded-full bg-panel px-3 text-sm font-semibold ring-1 ring-line" onClick={() => swap.onSave?.()}>Save as automation</button>
               </div>
             );
           }
@@ -252,6 +258,7 @@ export function ChatView({
           if (frame.type === "typing") return <TypingBubble key="typing" kind={loadKind} elapsed={elapsed} waking={waking} />;
           return null;
         })}
+        {plan && !context?.streaming && !context?.thinking && <PlanBoard plan={plan} highlighted={context?.highlighted} disabled={loading} onChange={(stepId) => { setOpenStep(stepId); swap.onOpen(stepId); }} onRemove={(index) => swap.onRemove?.(index)} onAdd={(index, text) => swap.onAdd?.(index, text)} onPreview={() => swap.onPreview?.()} onConnect={onConnect} connections={context?.connections} />}
         <div ref={endRef} />
       </div>
 
@@ -577,10 +584,18 @@ function EmptyState({ onExample }: { onExample: () => void }) {
   );
 }
 
-function Speech({ text, caret }: { text: string; caret?: boolean }) {
+function Speech({ text, caret, dots }: { text: string; caret?: boolean; dots?: boolean }) {
   return (
     <p className={`chat-rise rounded-3xl rounded-bl-md bg-panel px-4 py-3 text-sm font-medium leading-relaxed shadow-[var(--shadow-card)] ring-1 ring-line ${BUBBLE}`}>
-      {text}
+      {dots && !text ? (
+        <span className="inline-flex items-center gap-1" role="status" aria-label="Typing">
+          <i className="typing-dot size-1.5 rounded-full bg-ink" />
+          <i className="typing-dot size-1.5 rounded-full bg-ink [animation-delay:150ms]" />
+          <i className="typing-dot size-1.5 rounded-full bg-ink [animation-delay:300ms]" />
+        </span>
+      ) : (
+        text
+      )}
       {caret ? <span className="typing-caret" aria-hidden="true" /> : null}
     </p>
   );
@@ -913,7 +928,7 @@ function BooleanAnswer({ disabled, onCommit }: { disabled: boolean; onCommit: (v
 
 function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullable<ChatContext["needs"]>; disabled: boolean; onPick: (id: string, slug: string, name: string) => void; onConnect: (app: PlanApp) => void }) {
   return (
-    <div className="flex flex-col gap-3">
+    <div className="chat-card-in flex flex-col gap-3">
       {needs.map((need) => (
         <div key={need.id} className="rounded-3xl bg-panel p-3 ring-1 ring-line">
           <p className="text-sm font-semibold">{need.text}</p>
@@ -1713,6 +1728,55 @@ function TypingBubble({ kind, elapsed, waking }: { kind: LoadKind; elapsed: numb
       </span>
     </div>
   );
+}
+
+function PlanBoard({ plan, highlighted, disabled, connections, onChange, onRemove, onAdd, onPreview, onConnect }: { plan: Plan; highlighted?: string[]; disabled: boolean; connections?: AppConnection[]; onChange: (stepId: string) => void; onRemove: (index: number) => void; onAdd: (index: number, text: string) => void; onPreview: () => void; onConnect: (app: PlanApp) => void }) {
+  const [draft, setDraft] = useState<{ index: number; text: string } | null>(null);
+  const ready = plan.steps.every((step) => stepReady(step, plan.request ?? "", connections ?? []));
+  return (
+    <section className="chat-card-in flex flex-col gap-2" aria-label="Plan">
+      {plan.steps.map((step, index) => {
+        const flow = stepFlow(step, plan.request ?? "", index, plan.steps);
+        const linked = stepLink(step, connections);
+        return (
+          <article key={step.id} className={`rounded-3xl bg-panel p-3 ring-1 ${highlighted?.includes(step.id) ? "ring-yellow" : "ring-line"}`}>
+            <div className="flex items-start gap-3">
+              <span className="grid size-10 shrink-0 place-items-center rounded-full bg-ground ring-1 ring-line">
+                <AppIcon name={step.app?.name || "Step"} logo={null} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <h2 className="text-sm font-bold leading-snug">{stepHeadline(step, plan.request ?? "", index, plan.steps)}</h2>
+                <p className="mt-1 text-xs text-muted">In: {flow.input}. Out: {flow.output}.</p>
+              </div>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button type="button" className="btn-ghost" disabled={disabled} onClick={() => onChange(step.id)}>Change</button>
+              <button type="button" className="btn-ghost" disabled={disabled} onClick={() => onRemove(index)}>Remove</button>
+              <button type="button" className="btn-ghost" disabled={disabled} onClick={() => setDraft({ index, text: "" })}>Add after</button>
+              {linked && linked.status !== "connected" ? (
+                <button type="button" className="min-h-11 rounded-2xl bg-yellow px-3 text-sm font-semibold text-ink" disabled={disabled} onClick={() => onConnect({ slug: step.app?.slug || "", name: step.app?.name || "App", logo: null })}>{step.app?.name} · Connect</button>
+              ) : null}
+            </div>
+            {draft?.index === index ? (
+              <form className="mt-2 flex gap-2" onSubmit={(event) => { event.preventDefault(); if (draft.text.trim()) onAdd(index, draft.text.trim()); setDraft(null); }}>
+                <input value={draft.text} onChange={(event) => setDraft({ index, text: event.target.value })} className="min-h-11 flex-1 rounded-full border border-line bg-ground px-3 text-sm outline-none" placeholder="What should this step do?" />
+                <button type="submit" className="btn-ink" disabled={disabled || !draft.text.trim()}>Add</button>
+              </form>
+            ) : null}
+          </article>
+        );
+      })}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-ghost" disabled={disabled} onClick={onPreview}>Preview</button>
+        {!ready ? <p className="self-center text-xs text-muted">Run waits until every step is ready.</p> : null}
+      </div>
+    </section>
+  );
+}
+
+function stepLink(step: Plan["steps"][number], connections: AppConnection[] | undefined): AppConnection | undefined {
+  if (!step.app?.slug || step.app.slug === "utility") return undefined;
+  return connections?.find((item) => item.slug === step.app?.slug || item.name === step.app?.name);
 }
 
 function StepSheet({
