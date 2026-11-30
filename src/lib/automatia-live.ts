@@ -439,6 +439,14 @@ export function filterSince(data: unknown, start: Date): unknown {
   return next;
 }
 
+/** "last 5" / "latest 3" is a count of recent items, not an id the person should type. */
+export function latestCount(request: string): number | null {
+  const match = request.match(/\b(?:last|latest|first|recent|newest)\s+(\d{1,2})\b/i);
+  if (!match?.[1]) return null;
+  const count = Number(match[1]);
+  return count > 0 && count <= 50 ? count : null;
+}
+
 export function plainMissing(app: string, field: string, tool: string | null = "", title = ""): string {
   const noun = field.replace(/_ids?$/i, "").replace(/[_-]+/g, " ").trim();
   const everyday = noun && !/deprecated|pagination|cursor|schema|enum/i.test(noun) ? noun : "item";
@@ -1072,9 +1080,11 @@ export async function runLiveSteps(
         emit({ type: "step", step_id: step.id, status: "done", text: shown.text, items: shown.items, link: shown.link, field: null, data });
         continue;
       }
-      const items = supplied && !supplied.direct ? extractOptions(supplied.data).slice(0, 5) : options?.listIds ? (await options.listIds(step.tool, field)).slice(0, 5) : [];
+      const wanted = latestCount(options?.request ?? "") ?? 5;
+      const items = supplied && !supplied.direct ? extractOptions(supplied.data).slice(0, wanted) : options?.listIds ? (await options.listIds(step.tool, field)).slice(0, wanted) : [];
       if (!items.length) {
-        emit({ type: "step", step_id: step.id, status: "failed", text: plainMissing(step.appName, field, step.tool ?? "", step.title), items: [], link: null, field });
+        const recent = latestCount(options?.request ?? "");
+        emit({ type: "step", step_id: step.id, status: "failed", text: recent ? "I couldn't find any recent ones. Nothing after it ran." : plainMissing(step.appName, field, step.tool ?? "", step.title), items: [], link: null, field: recent ? null : field });
         return;
       }
       logAutomatia("run", "fan_out", { tool: step.tool, field, count: items.length });

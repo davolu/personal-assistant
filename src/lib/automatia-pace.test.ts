@@ -1,9 +1,25 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyPace, clauseLine, initialPace, nextTokenEnd, noteConnection, paceForLog, revealAt, settlePace, singularName, splitClauses, tickPace, WORD_MS } from "./automatia-guide";
+import { applyPace, clauseLine, friendlyReply, initialPace, nextTokenEnd, noteConnection, paceForLog, presentationAt, PRELUDE_MS, revealAt, settlePace, singularName, splitClauses, stepHeadline, tickPace, WORD_MS } from "./automatia-guide";
 import { planConnect } from "./connect-flow";
 
 const PROMPT = "Whenever a new email arrives in Gmail with an invoice attached, save the details as a new row in Google Sheets, create a task in Asana to review it, add a card to Trello for the finance team, post a message to the #finance channel on Slack, and create an event in Google Calendar to pay it on Friday.";
+
+test("a summary request names the captions, not the word last", () => {
+  const request = "Summarise my last 5 Instagram captions into a new Google Doc";
+  const steps = [
+    { id: "s1", kind: "action", tool: "INSTAGRAM_GET_IG_USER_MEDIA", title: "Get posts", app: { name: "Instagram", slug: "instagram" } },
+    { id: "s2", kind: "action", tool: "UTILITY_SUMMARISE", title: "Summarise", app: { name: "Summarise", slug: "utility" } },
+    { id: "s3", kind: "action", tool: "GOOGLEDOCS_CREATE_DOCUMENT", title: "Create document", app: { name: "Google Docs", slug: "googledocs" } },
+  ];
+  const reply = friendlyReply({ request, steps });
+  assert.doesNotMatch(reply, /putting the last/i);
+  assert.match(reply, /summarise your captions/i);
+  assert.match(reply, /summary in a new Google Doc/i);
+  assert.equal(stepHeadline(steps[0]!, request, 0, steps), "1. Get your last 5 captions from Instagram");
+  assert.equal(stepHeadline(steps[1]!, request, 1, steps), "2. Summarise the captions");
+  assert.equal(stepHeadline(steps[2]!, request, 2, steps), "3. Create a new Google Doc with the summary");
+});
 
 test("a trigger plus five actions keep their own words", () => {
   const clauses = splitClauses(PROMPT);
@@ -31,6 +47,23 @@ test("steps appear one at a time and run waits until the end", () => {
   for (let index = 0; index < steps.length; index += 1) state = settlePace(state, `s${index}`);
   assert.equal(state.visible, steps.length);
   assert.equal(state.summary, true);
+});
+
+test("a new message is not fully on screen at the start", () => {
+  const reply = "I'll summarise your captions, then I'll put the summary in a document.";
+  const start = presentationAt(reply, 3, 0);
+  assert.equal(start.text, "");
+  assert.notEqual(start.text, reply);
+  assert.equal(start.dots, true);
+  assert.equal(start.cards, 0);
+  const mid = presentationAt(reply, 3, PRELUDE_MS + WORD_MS * 4);
+  assert.ok(mid.text.length > 0);
+  assert.ok(mid.text.length < reply.length);
+  assert.equal(mid.cards, 0);
+  const done = presentationAt(reply, 3, PRELUDE_MS + reply.length * WORD_MS + WORD_MS * 4);
+  assert.equal(done.text, reply);
+  assert.ok(done.cards >= 1);
+  assert.equal(presentationAt(reply, 3, 0, true).text, reply);
 });
 
 test("a new reply is partial at intermediate times and a restored one is whole", () => {

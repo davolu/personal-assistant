@@ -1,10 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { classifyEffect } from "@/assistant/policy";
 import { readableError } from "@/lib/readable-error";
+import { isUtilityTool } from "@/lib/automatia-utilities";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { applyPace, choiceNeedsFromPlan, friendlyReply, noteConnection, paceForLog, planNeeds, runBlock, sensitiveLine, settlePace, tickPace, WORD_MS, type PaceState } from "@/lib/automatia-guide";
+import { applyPace, applyPresentation, changedStepIds, choiceNeedsFromPlan, friendlyReply, noteConnection, paceForLog, planNeeds, PRELUDE_MS, runBlock, sensitiveLine, settlePace, stepReady, type PaceState } from "@/lib/automatia-guide";
 import { planConnect } from "@/lib/connect-flow";
 import { connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
@@ -46,6 +48,7 @@ export function AutomatiaClient() {
   const [needs, setNeeds] = useState<{ id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean }[]; picked?: string }[]>([]);
   const [pace, setPace] = useState<PaceState | null>(null);
   const [showRun, setShowRun] = useState(false);
+  const [highlight, setHighlight] = useState<string[]>([]);
   const outputsRef = useRef<Record<string, unknown>>({});
   const [stepRunning, setStepRunning] = useState(false);
   const [connections, setConnections] = useState<AppConnection[] | null>(null);
@@ -130,6 +133,7 @@ export function AutomatiaClient() {
     setGap(null);
     setFix(null);
     setNeeds([]);
+    if (editing && plan) setHighlight(changedStepIds(plan.steps, next.steps));
     setStage(planNeeds(next).length ? "choose" : activeQuestion(next) ? "ready" : "gaps");
     const remembered = { ...next, request: next.request || requestText };
     setPhase({ name: "ready", plan: remembered, request: requestText, editing, notice });
@@ -217,7 +221,7 @@ export function AutomatiaClient() {
       pushNote("error", "The planner returned something unexpected. Try again.");
       return;
     }
-    adoptPlan(parsed, requestText);
+    adoptPlan(parsed, requestText, true);
   }
 
   async function submitAnswer(question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string, silent = false) {
@@ -296,7 +300,7 @@ export function AutomatiaClient() {
     setApproving(true);
   }
 
-  async function runApproved(approvedIds: string[], startAt?: string, fillOverride?: { stepId: string; field: string; value: string; display: string }[]) {
+  async function runApproved(approvedIds: string[], startAt?: string, fillOverride?: { stepId: string; field: string; value: string; display: string }[], preview = false) {
     if (!plan || busy) return;
     const usedFills = fillOverride ?? fills;
     const token = ++generation.current;
@@ -317,7 +321,7 @@ export function AutomatiaClient() {
         listener: askedForListener(request),
         start_at: startAt,
         prior: startAt ? outputsRef.current : {},
-        steps: plan.steps.map((step) => ({
+        steps: plan.steps.filter((step) => !preview || (step.tool && (isUtilityTool(step.tool) || classifyEffect(step.tool) === "read"))).map((step) => ({
           id: step.id,
           kind: step.kind,
           tool: step.tool,
@@ -507,6 +511,7 @@ export function AutomatiaClient() {
       return;
     }
     setSwapFor(null);
+    setHighlight(changedStepIds(plan.steps, next.steps));
     const noteId = nextId("note");
     setPhase({ name: "ready", plan: next, request, editing, notice: "Swapped that step." });
     setLog((entries) => [...withPlan(entries, next), { id: noteId, type: "note", text: "Swapped that step." }]);
@@ -543,6 +548,7 @@ export function AutomatiaClient() {
     const notice = workflowAction === "accept" ? "Got it. Nothing has run yet." : workflowAction === "cancel" || next.status === "cancelled" ? "Cancelled. Nothing was run." : "";
     const cancelled = workflowAction === "cancel" || next.status === "cancelled";
     setSwapFor(null);
+    setHighlight(changedStepIds(plan.steps, next.steps));
     setPhase({ name: "ready", plan: next, request, editing: workflowAction === "accept" || cancelled ? false : editing, notice });
     setLog((entries) => {
       const updated = withPlan(entries, next);
@@ -790,10 +796,17 @@ export function AutomatiaClient() {
     setPace(paceForLog(reply, steps, log));
   }, [stage, plan, pace, connections, log]);
 
+  const clock = useRef({ reply: "", at: 0 });
+  if (pace && clock.current.reply !== pace.reply) clock.current = { reply: pace.reply, at: 0 };
   useEffect(() => {
-    if (!pace || pace.shown >= pace.reply.length) return;
+    if (!pace || pace.instant) return;
+    if (pace.shown >= pace.reply.length && pace.visible >= pace.steps.length) return;
+    if (!clock.current.at) clock.current.at = performance.now();
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
-    const timer = window.setTimeout(() => setPace((current) => (current ? tickPace(current, { reducedMotion: reduced }) : current)), reduced ? 0 : WORD_MS);
+    const timer = window.setTimeout(() => {
+      const elapsed = performance.now() - clock.current.at;
+      setPace((current) => (current ? applyPresentation(current, elapsed, reduced) : current));
+    }, reduced ? 0 : pace.shown === 0 && pace.visible === 0 ? PRELUDE_MS : 32);
     return () => window.clearTimeout(timer);
   }, [pace]);
 
@@ -810,7 +823,7 @@ export function AutomatiaClient() {
   useEffect(() => {
     if (!pace) return;
     setLog((entries) => applyPace(entries, pace) as typeof entries);
-    if (pace.summary) setShowRun(true);
+    if (pace.summary && plan && plan.steps.every((step) => stepReady(step, plan.request ?? request, connections ?? []))) setShowRun(true);
   }, [pace]);
 
   useEffect(() => {
@@ -936,7 +949,9 @@ export function AutomatiaClient() {
     fix,
     needs,
     showRun,
-    streaming: Boolean(pace && pace.shown < pace.reply.length),
+    streaming: Boolean(pace && !pace.instant && pace.shown < pace.reply.length),
+    thinking: Boolean(pace && !pace.instant && pace.shown === 0 && pace.reply.length > 0),
+    highlighted: highlight,
     runBlock: plan ? runBlock(plan.steps.map((step) => ({ ...step, missing: step.missing.filter((field) => !fills.some((fill) => fill.stepId === step.id && fill.field === field)) }))) : "",
   };
 
@@ -950,7 +965,25 @@ export function AutomatiaClient() {
       waking={health === "waking"}
       draft={draft}
       health={health}
-      swap={{ stepId: swapFor, list: swapList, query: swapQuery, busy: swapBusy, error: swapError, onOpen: (id) => void openSwap(id), onQuery: setSwapQuery, onSearch: searchSwap, onChoose: (tool) => void chooseTool(tool) }}
+      swap={{
+        stepId: swapFor,
+        list: swapList,
+        query: swapQuery,
+        busy: swapBusy,
+        error: swapError,
+        onOpen: (id) => void openSwap(id),
+        onQuery: setSwapQuery,
+        onSearch: searchSwap,
+        onChoose: (tool) => void chooseTool(tool),
+        onRemove: (index) => void runWorkflow("remove", { index }),
+        onAdd: (index, text) => void runWorkflow("add", { index: index + 1, text }),
+        onPreview: () => {
+          if (!plan) return;
+          const ids = plan.steps.filter((step) => step.tool && (isUtilityTool(step.tool) || classifyEffect(step.tool) === "read")).map((step) => step.id);
+          void runApproved(ids, undefined, undefined, true);
+        },
+        onSave: () => pushNote("note", "I'll keep this as an automation."),
+      }}
       offerBusy={actionBusy}
       context={context}
       onDraft={setDraft}

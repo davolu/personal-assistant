@@ -169,6 +169,30 @@ test("a run checks once, passes data along, and stops on a friendly failure", as
   assert.match(doneLine({ kind: "action", appName: "Google Sheets", tool: "GOOGLESHEETS_VALUES_UPDATE", title: "Add spreadsheet row" }, { updatedRows: 3, name: "Invoices" }), /Added 3 rows to Invoices/);
 });
 
+test("a recent count uses the list instead of asking for an id", async () => {
+  const events: { status?: string; text?: string }[] = [];
+  const calls: string[] = [];
+  await runLiveSteps(
+    [{ id: "s1", tool: "APP_GET_MEDIA", title: "Get media", text: "", appName: "Instagram", appSlug: "instagram", writes: false, risky: false, requiresApproval: false, args: {} }],
+    async (tool, args) => {
+      calls.push(`${tool}:${String(args.media_id ?? "")}`);
+      return { ok: true, data: { caption: "Blue cups" } };
+    },
+    (event) => { if (event.type === "step") events.push({ status: event.status, text: event.text }); },
+    { request: "Summarise my last 5 Instagram captions", describe: async () => ({ required: ["media_id"], dateFields: [], contentFields: [] }), listIds: async () => [{ id: "1789", label: "Blue cups" }, { id: "1790", label: "Second" }, { id: "1791", label: "Third" }, { id: "1792", label: "Fourth" }, { id: "1793", label: "Fifth" }, { id: "1794", label: "Sixth" }] },
+  );
+  assert.equal(calls.length, 5);
+  assert.equal(events.some((event) => /needs a media/i.test(event.text ?? "")), false);
+  const empty: string[] = [];
+  await runLiveSteps(
+    [{ id: "s1", tool: "APP_GET_MEDIA", title: "Get media", text: "", appName: "Instagram", appSlug: "instagram", writes: false, risky: false, requiresApproval: false, args: {} }],
+    async () => ({ ok: true, data: {} }),
+    (event) => { if (event.type === "step" && event.status === "failed") empty.push(event.text); },
+    { request: "Summarise my last 5 Instagram captions", describe: async () => ({ required: ["media_id"], dateFields: [], contentFields: [] }), listIds: async () => [] },
+  );
+  assert.equal(empty[0], "I couldn't find any recent ones. Nothing after it ran.");
+});
+
 test("listed posts are written into the new document with their dates", async () => {
   const calls: { tool: string; args: Record<string, unknown> }[] = [];
   const events: { link: string | null }[] = [];

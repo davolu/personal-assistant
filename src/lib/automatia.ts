@@ -202,7 +202,8 @@ export function isPlanEdit(text: string, finished = false): boolean {
   if (/\bstep\s+\d+\b/i.test(message)) return true;
   if (/\b(change|swap|replace|remove|delete|drop|skip)\b/i.test(message) && /\b(step|app|that|it|this)\b/i.test(message)) return true;
   if (/\binstead\b/i.test(message)) return true;
-  if (/\balso\s+(send|post|add|include|share|save)\b/i.test(message)) return true;
+  if (/\balso\s+(send|post|add|include|share|save|email|forward)\b/i.test(message)) return true;
+  if (/\bonly the last\b/i.test(message)) return true;
   return false;
 }
 
@@ -417,6 +418,8 @@ export type ChatContext = {
   runBlock?: string;
   showRun?: boolean;
   streaming?: boolean;
+  thinking?: boolean;
+  highlighted?: string[];
 };
 
 export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean }[]; picked?: string };
@@ -970,10 +973,10 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
     }
     if (entry.type === "user") {
       frames.push({ type: "user", text: entry.text, small: entry.small });
-      if (!placed && plan && !entry.small && plan.steps.length > 0 && !hasAssistant) {
-        frames.push({ type: "assistant", text: assistantOpening(plan) });
-        placed = true;
-      }
+    if (!placed && plan && !entry.small && plan.steps.length > 0 && !hasAssistant && context?.stage !== "choose") {
+      frames.push({ type: "assistant", text: assistantOpening(plan) });
+      placed = true;
+    }
       continue;
     }
     if (entry.type === "assistant") {
@@ -1179,6 +1182,7 @@ function workflowCall(raw: Record<string, unknown>): UpstreamCall | { error: str
     const text = cleanText(raw.text, ADD_TEXT_MAX);
     if (!text.ok) return { error: text.error.startsWith("Keep it under") ? "Keep the new step under 500 characters." : "Say what the new step should do." };
     body.text = text.text;
+    if (typeof raw.index === "number" && Number.isInteger(raw.index) && raw.index >= 0 && raw.index <= 99) body.index = raw.index;
   }
   return { path: "/workflow", body };
 }
