@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { SUPPORTED_TOOLKITS, toolkitComposioSlug, toolkitLogo } from "@/lib/toolkits";
+import { emptyPickerLine, failureNext } from "@/lib/automatia-guide";
 import { approvalRowsFromPlan, askForField, confirmLine, contentChip, idFromLink, isEnumField, isIdField, isSelfField, namedLogin } from "@/lib/automatia-live";
 import {
   actionCard,
@@ -93,6 +94,7 @@ export function ChatView({
   onAcceptOffer,
   onCancelOffer,
   onConnect,
+  onPickNeed,
   onSecret,
   onGap,
   onFix,
@@ -122,6 +124,7 @@ export function ChatView({
   onAcceptOffer: () => void;
   onCancelOffer: () => void;
   onConnect: (app: PlanApp) => void;
+  onPickNeed?: (id: string, slug: string, name: string) => void;
   onSecret: (app: PlanApp, values: Record<string, string>) => void;
   onGap: (value: string, display: string) => void;
   onFix: (value: string, display: string) => void;
@@ -189,6 +192,9 @@ export function ChatView({
             return (
               <div key={`assistant-${index}`} className={`flex flex-col gap-2 ${BUBBLE}`}>
                 <Speech text={frame.text} />
+                {context?.stage === "choose" && context.needs && context.needs.length > 0 && index === frames.findIndex((item) => item.type === "assistant") && (
+                  <ChoiceCards needs={context.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name)} onConnect={onConnect} />
+                )}
                 {index === frames.findIndex((item) => item.type === "assistant") && plan && plan.steps.length > 0 && (
                   <button type="button" className="self-start text-sm font-semibold text-accent-dark" onClick={() => setOpenStep(plan.steps[0]?.id || null)}>
                     Details
@@ -211,14 +217,14 @@ export function ChatView({
             return <ConnectBubble key={`connect-${frame.slug}`} app={{ slug: frame.slug, name: frame.name, logo: frame.logo ?? null }} status={frame.status} fields={frame.fields} alternatives={frame.alternatives} disabled={loading} onConnect={onConnect} onSecret={onSecret} />;
           }
           if (frame.type === "question") {
-            return <QuestionBubble key={frame.key} question={frame.question} plan={plan} disabled={loading} onAnswer={onAnswer} />;
+            return <QuestionBubble key={frame.key} question={frame.question} plan={plan} disabled={loading} onAnswer={onAnswer} onReconnect={onConnect} />;
           }
           if (frame.type === "change") return <ChangeBubble key={`change-${index}`} text={frame.text} />;
           if (frame.type === "error") return <ErrorBubble key={`error-${index}`} text={frame.text} />;
           if (frame.type === "note") return <NoteBubble key={`note-${index}`} text={frame.text} />;
           if (frame.type === "progress") return <ProgressBubble key={`progress-${index}`} text={frame.text} status={frame.status} items={frame.items} link={frame.link} onRetry={frame.status === "failed" ? onAgain : undefined} />;
           if ((frame.type === "action" || frame.type === "approve") && plan) {
-            return <ConfirmBubble key="confirm" plan={plan} text={context?.confirmText} busy={loading || offerBusy} onRun={onRun} onCancel={frame.type === "approve" ? onCloseReview : onCancel} />;
+            return <ConfirmBubble key="confirm" plan={plan} text={context?.confirmText} busy={loading || offerBusy} blocked={context?.runBlock} onRun={onRun} onCancel={frame.type === "approve" ? onCloseReview : onCancel} />;
           }
           if (frame.type === "gap") return <AskBubble key={`gap-${frame.ask.stepId}-${frame.ask.field}`} ask={frame.ask} plan={plan} disabled={loading} onAnswer={onGap} />;
           if (frame.type === "fix") return <AskBubble key={`fix-${frame.ask.stepId}-${frame.ask.field}`} ask={frame.ask} plan={plan} disabled={loading} onAnswer={onFix} prompt={frame.ask.label} />;
@@ -651,11 +657,13 @@ function QuestionBubble({
   plan,
   disabled,
   onAnswer,
+  onReconnect,
 }: {
   question: UiQuestion;
   plan: Plan | null;
   disabled: boolean;
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string, silent?: boolean) => void;
+  onReconnect?: (app: PlanApp) => void;
 }) {
   if (isSelfField(question.field, `${question.help ?? ""} ${question.label}`) && !isObjectQuestion(question)) {
     return <SelfQuestion question={question} plan={plan} disabled={disabled} onAnswer={onAnswer} />;
@@ -667,7 +675,7 @@ function QuestionBubble({
     <div data-question-card className={`chat-rise flex flex-col gap-2 ${BUBBLE}`} onFocus={keepCardVisible}>
       {!object && <Speech text={questionLine(question)} />}
       {help && !object && <p className="px-1 text-sm leading-relaxed text-muted">{help}</p>}
-      <QuestionControl question={question} variables={question.kind === "text_with_variables" || object ? variables : []} disabled={disabled} plan={plan} onAnswer={onAnswer} />
+      <QuestionControl question={question} variables={question.kind === "text_with_variables" || object ? variables : []} disabled={disabled} plan={plan} onAnswer={onAnswer} onReconnect={onReconnect} />
     </div>
   );
 }
@@ -678,12 +686,14 @@ function QuestionControl({
   disabled,
   plan,
   onAnswer,
+  onReconnect,
 }: {
   question: UiQuestion;
   variables: UiVariable[];
   disabled: boolean;
   plan: Plan | null;
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
+  onReconnect?: (app: PlanApp) => void;
 }) {
   const suggestion = plainSuggestion(question) || contentChip(plan?.request ?? "", question.field);
   if (isObjectQuestion(question)) {
@@ -741,6 +751,7 @@ function QuestionControl({
         suggestion={suggestion}
         disabled={disabled}
         onAnswer={onAnswer}
+        onReconnect={onReconnect}
       />
     );
   }
@@ -883,14 +894,39 @@ function BooleanAnswer({ disabled, onCommit }: { disabled: boolean; onCommit: (v
   );
 }
 
-function ConfirmBubble({ plan, text, busy, onRun, onCancel }: { plan: Plan; text?: string; busy: boolean; onRun: (approvedIds: string[]) => void; onCancel: () => void }) {
+function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullable<ChatContext["needs"]>; disabled: boolean; onPick: (id: string, slug: string, name: string) => void; onConnect: (app: PlanApp) => void }) {
+  return (
+    <div className="flex flex-col gap-3">
+      {needs.map((need) => (
+        <div key={need.id} className="rounded-3xl bg-panel p-3 ring-1 ring-line">
+          <p className="text-sm font-semibold">{need.text}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {need.apps.map((app) => (
+              <button key={app.slug} type="button" className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${need.picked === app.slug ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled} onClick={() => (app.connected ? onPick(need.id, app.slug, app.name) : onConnect({ slug: app.slug, name: app.name, logo: null }))}>
+                {app.name}
+                {app.connected ? " ✓" : " · Connect"}
+              </button>
+            ))}
+          </div>
+          {need.picked && (
+            <button type="button" className="mt-2 text-sm font-semibold text-accent-dark" onClick={() => onPick(need.id, "", need.apps.find((app) => app.slug === need.picked)?.name ?? "")}>
+              Change
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ConfirmBubble({ plan, text, busy, blocked, onRun, onCancel }: { plan: Plan; text?: string; busy: boolean; blocked?: string; onRun: (approvedIds: string[]) => void; onCancel: () => void }) {
   const ids = approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id);
   const line = text?.trim() || confirmFromPlan(plan);
   return (
     <div data-approve className={`chat-rise flex flex-col gap-2 ${BUBBLE}`}>
-      <Speech text={line} />
+      <Speech text={blocked || line} />
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn-ink disabled:opacity-50" disabled={busy} onClick={() => onRun(ids)}>
+        <button type="button" className="btn-ink disabled:opacity-50" disabled={busy || Boolean(blocked)} onClick={() => onRun(ids)}>
           Approve & run
         </button>
         <button type="button" className="btn-ghost disabled:opacity-50" disabled={busy} onClick={onCancel}>
@@ -1073,6 +1109,7 @@ function PickAnswer({
   suggestion,
   disabled,
   onAnswer,
+  onReconnect,
 }: {
   question: UiQuestion;
   toolkit: PlanApp;
@@ -1080,6 +1117,7 @@ function PickAnswer({
   suggestion: string;
   disabled: boolean;
   onAnswer: (question: UiQuestion, value: string | number | boolean | Record<string, string | number | boolean>, display: string) => void;
+  onReconnect?: (app: PlanApp) => void;
 }) {
   const [mode, setMode] = useState<"loading" | "pick" | "link">("loading");
   const [options, setOptions] = useState<{ id: string; label: string }[]>([]);
@@ -1124,6 +1162,16 @@ function PickAnswer({
   }, [query, question, suggestion, toolkit.name, toolkit.slug]);
   if (mode === "link") {
     return (
+      <div className="flex flex-col gap-2">
+        <p className="px-1 text-sm text-muted">{emptyPickerLine(toolkit.name, question.field)}</p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink" disabled={disabled} onClick={() => onReconnect?.(toolkit)}>
+            Reconnect
+          </button>
+          <button type="button" className="min-h-11 rounded-full bg-panel px-3 text-sm font-semibold ring-1 ring-line" disabled={disabled} onClick={() => onReconnect?.(toolkit)}>
+            Share
+          </button>
+        </div>
       <PasteLink
         disabled={disabled}
         createLabel={createLabel}
@@ -1142,6 +1190,7 @@ function PickAnswer({
         }}
         onCommit={(value) => onAnswer(question, idFromLink(value) || value, value)}
       />
+      </div>
     );
   }
   const needle = query.trim().toLowerCase();
@@ -1313,7 +1362,7 @@ function ErrorBubble({ text, onRetry }: { text: string; onRetry?: () => void }) 
       </p>
       {onRetry && (
         <button type="button" className="min-h-11 self-start rounded-full bg-yellow px-3 text-sm font-semibold text-ink" onClick={onRetry}>
-          Retry
+          {failureNext(text)}
         </button>
       )}
     </div>

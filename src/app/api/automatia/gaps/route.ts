@@ -55,6 +55,13 @@ export async function POST(request: Request) {
           continue;
         }
       }
+      const property = schema.properties[gap.field.toLowerCase()];
+      const kind = property && typeof property === "object" && "type" in property && typeof (property as { type?: unknown }).type === "string" ? (property as { type: string }).type : "";
+      if (kind === "boolean") {
+        gaps.push({ step_id: step.id, field: gap.field, pick: true, label, options: [{ id: "true", label: "Yes" }, { id: "false", label: "No" }], app: { slug: step.appSlug, name: step.appName } });
+        if (gaps.length >= 8) return Response.json({ gaps, filled }, { headers });
+        continue;
+      }
       if (gap.pick && step.tool && classifyEffect(step.tool) === "read" && process.env.COMPOSIO_API_KEY) {
         const catalog = await catalogFor(step.tool);
         const description = schema.descriptions[gap.field.toLowerCase()] ?? "";
