@@ -2,6 +2,7 @@ import { chromium } from "playwright";
 import { mkdir } from "node:fs/promises";
 
 const base = process.env.AUTOMATIA_BASE || "https://www.agentdocker.io";
+const target = process.env.AUTOMATIA_URL || `${base}/automatia`;
 const out = process.env.OUT || "/opt/cursor/artifacts/looks-good-before";
 await mkdir(out, { recursive: true });
 const prompt = "Summarise my last 5 Instagram captions into a new Google Doc";
@@ -44,7 +45,7 @@ await page.route("**/api/automatia", (route) => {
   if (route.request().method() === "GET") return route.fulfill({ json: { ready: true } });
   return route.fallback();
 });
-await page.goto(`${base}/automatia`, { waitUntil: "domcontentloaded", timeout: 45000 });
+await page.goto(target, { waitUntil: "domcontentloaded", timeout: 45000 });
 await page.waitForTimeout(1200);
 const label = async () => page.getByRole("button", { name: /Looks good|Got it/ }).first().innerText();
 console.log("before", await label());
