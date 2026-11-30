@@ -1,5 +1,6 @@
 import { connection } from "next/server";
 import { appsSearchPath, publicPlannerError, upstreamCall } from "@/lib/automatia";
+import { adjustPlannedTools, catalogFromRaw, type CatalogTool } from "@/lib/automatia-live";
 
 export const maxDuration = 300;
 
@@ -50,7 +51,9 @@ async function forward(path: string, body?: Record<string, unknown>) {
       const errorText = data && typeof data === "object" && "error_text" in data && typeof data.error_text === "string" ? data.error_text : undefined;
       return Response.json({ error, error_text: errorText }, { status: passStatus(response.status), headers: { "cache-control": "no-store" } });
     }
-    return Response.json(data, { headers: { "cache-control": "no-store" } });
+    const requestText = typeof body?.text === "string" ? body.text : "";
+    const adjusted = requestText && data && typeof data === "object" && Array.isArray((data as { steps?: unknown }).steps) ? await retarget(data, requestText) : data;
+    return Response.json(adjusted, { headers: { "cache-control": "no-store" } });
   } catch (error) {
     const timeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
     const message = timeout ? "The planner took too long. Try again." : "The planner could not be reached. Try again.";
@@ -82,6 +85,34 @@ function passStatus(status: number): number {
   if (status === 401 || status === 404 || status === 409 || status === 422) return status;
   if (status >= 500) return 502;
   return status >= 400 ? status : 502;
+}
+
+async function retarget(data: unknown, request: string): Promise<unknown> {
+  if (!process.env.COMPOSIO_API_KEY || !data || typeof data !== "object") return data;
+  const steps = (data as { steps?: unknown }).steps;
+  if (!Array.isArray(steps)) return data;
+  const toolkits = [...new Set(steps.flatMap((step) => {
+    if (!step || typeof step !== "object" || typeof (step as { tool?: unknown }).tool !== "string") return [];
+    const toolkit = (step as { tool: string }).tool.split("_")[0]?.toLowerCase() ?? "";
+    return toolkit ? [toolkit] : [];
+  }))];
+  const catalogs: Record<string, CatalogTool[]> = {};
+  await Promise.all(toolkits.map(async (toolkit) => {
+    catalogs[toolkit] = await toolkitCatalog(toolkit);
+  }));
+  return adjustPlannedTools(data, request, catalogs);
+}
+
+async function toolkitCatalog(toolkit: string): Promise<CatalogTool[]> {
+  try {
+    const { Composio } = await import("@composio/core");
+    const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+    const raw = (await composio.tools.getRawComposioTools({ toolkits: [toolkit], limit: 80 })) as unknown;
+    const list = Array.isArray(raw) ? raw : [];
+    return list.map((item) => catalogFromRaw(item)).filter((item): item is CatalogTool => item !== null);
+  } catch {
+    return [];
+  }
 }
 
 function fallbackError(status: number): string {

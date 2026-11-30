@@ -15,6 +15,17 @@ export function cosine(a: number[], b: number[]): number {
   return dot / (Math.sqrt(na) * Math.sqrt(nb));
 }
 
+/** Keyword overlap, blended with cosine when both sides have a vector. Same score retrieval uses. */
+export function textSimilarity(query: string, text: string, vectors?: { query?: number[]; text?: number[] }): number {
+  const qset = new Set(tokens(query));
+  const words = tokens(text);
+  let overlap = 0;
+  for (const word of words) if (qset.has(word)) overlap += 1;
+  const keyword = words.length === 0 ? 0 : overlap / Math.sqrt(words.length);
+  const semantic = vectors?.query && vectors?.text ? Math.max(0, cosine(vectors.query, vectors.text)) : 0;
+  return vectors?.query && vectors?.text ? 0.5 * keyword + 0.5 * semantic : keyword;
+}
+
 /**
  * Hybrid retrieval scoped to one owner (Ch17, Ch19).
  * Keyword overlap always runs. Cosine is blended in when both sides have a vector.
@@ -28,20 +39,12 @@ export function retrieve(
 ): MemoryItem[] {
   const limit = opts.limit ?? 5;
   const minScore = opts.minScore ?? 0.2;
-  const q = tokens(query);
-  const qset = new Set(q);
   const ranked = items
     .filter((item) => item.userId === undefined || item.userId === opts.userId)
-    .map((item) => {
-      const words = tokens(item.text);
-      let overlap = 0;
-      for (const w of words) if (qset.has(w)) overlap += 1;
-      const keyword = words.length === 0 ? 0 : overlap / Math.sqrt(words.length);
-      const semantic =
-        opts.queryEmbedding && item.embedding ? Math.max(0, cosine(opts.queryEmbedding, item.embedding)) : 0;
-      const score = item.embedding && opts.queryEmbedding ? 0.5 * keyword + 0.5 * semantic : keyword;
-      return { item, score };
-    })
+    .map((item) => ({
+      item,
+      score: textSimilarity(query, item.text, { query: opts.queryEmbedding, text: item.embedding }),
+    }))
     .filter((row) => row.score >= minScore)
     .sort((a, b) => b.score - a.score || a.item.id.localeCompare(b.item.id));
   return ranked.slice(0, limit).map((row) => row.item);

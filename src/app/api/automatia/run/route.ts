@@ -1,4 +1,4 @@
-import { allowAnotherRun, chooseAppendTool, chooseListTool, describeTool, extractOptions, logAutomatia, normalizeListedTool, parseLiveRun, publicRunError, rememberedRuns, rememberRun, runLiveSteps, slugBag, type ListedTool, type RunEvent } from "@/lib/automatia-live";
+import { allowAnotherRun, catalogFromRaw, chooseAppendTool, chooseListTool, chooseProducer, describeTool, extractOptions, logAutomatia, normalizeListedTool, parseLiveRun, producerArgs, producerServesRequest, publicRunError, rememberedRuns, rememberRun, runLiveSteps, slugBag, type CatalogTool, type ListedTool, type RunEvent } from "@/lib/automatia-live";
 import { connectionSnapshot } from "@/lib/connection-status";
 import { createComposioProvider } from "@/lib/composio-provider";
 import { getSession } from "@/lib/session";
@@ -51,6 +51,21 @@ export async function POST(request: Request) {
           describe: async (tool) => {
             const raw = await rawTool(tool);
             return raw ? describeTool(raw) : null;
+          },
+          supply: async (step, field) => {
+            const toolkit = (step.tool ?? "").split("_")[0]?.toLowerCase() ?? "";
+            const catalog = toolkit ? await listCatalog(toolkit) : [];
+            const raw = step.tool ? await rawTool(step.tool) : null;
+            const producer = chooseProducer(catalog, { name: field, description: fieldDescription(raw, field) });
+            if (!producer) return null;
+            logAutomatia("run", "producer", { tool: producer.slug, field, direct: producerServesRequest(producer, requestText) });
+            try {
+              const outcome = await provider.call(userId, producer.slug, producerArgs(producer, requestText));
+              if (!outcome.ok) return null;
+              return { data: outcome.data, direct: producerServesRequest(producer, requestText) };
+            } catch {
+              return null;
+            }
           },
           listIds: async (tool, field) => {
             const toolkit = tool.split("_")[0]?.toLowerCase() ?? "";
@@ -113,6 +128,24 @@ async function rawTool(tool: string): Promise<unknown> {
     return list.find((item) => normalizeListedTool(item)?.slug === tool) ?? list[0] ?? null;
   } catch {
     return null;
+  }
+}
+
+function fieldDescription(raw: unknown, field: string): string {
+  if (!raw || typeof raw !== "object") return "";
+  const tool = catalogFromRaw(raw);
+  return tool?.inputs.find((item) => item.name === field.toLowerCase())?.description ?? "";
+}
+
+async function listCatalog(toolkit: string): Promise<CatalogTool[]> {
+  try {
+    const { Composio } = await import("@composio/core");
+    const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+    const raw = (await composio.tools.getRawComposioTools({ toolkits: [toolkit], limit: 80 })) as unknown;
+    const list = Array.isArray(raw) ? raw : [];
+    return list.map((item) => catalogFromRaw(item)).filter((item): item is CatalogTool => item !== null);
+  } catch {
+    return [];
   }
 }
 

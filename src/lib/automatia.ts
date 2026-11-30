@@ -540,14 +540,9 @@ export function plainSuggestion(question: UiQuestion): string {
   return suggestion;
 }
 
-export function publicHelp(help: string | null | undefined): string | null {
-  if (!help) return null;
-  const text = help.trim();
-  if (!text) return null;
-  if (/\b(llm|gpt|claude|gemini|schema|slug|endpoint|gliner|webhook|yyyy|iso\s*8601|iana|rrule|immutable|identifier|uuid|critical|parameter|property)\b/i.test(text)) return null;
-  if (/\bmust be\b/i.test(text) || /\b1\)/.test(text)) return null;
-  if (text.length > 140) return null;
-  return text;
+/** Schema and tool descriptions stay off the screen. The question itself is the hint. */
+export function publicHelp(_help: string | null | undefined): string | null {
+  return null;
 }
 
 export function friendlyBindings(text: string, plan: Plan): string {

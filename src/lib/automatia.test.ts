@@ -205,6 +205,7 @@ test("the opening summarises every step and connect comes before questions", () 
   assert.ok(page);
   assert.equal(assistantOpening(page), 'Got it. I\'ll create the page "AI agents for beginners" in Notes.');
   assert.equal(publicHelp("CRITICAL: Must be either: 1) A valid UUID in dashed format"), null);
+  assert.equal(publicHelp("The numeric ID of the Instagram media object from the Graph API. Obtain numeric IDs from a list action."), null);
   const question = activeQuestion(plan);
   assert.ok(question);
   const waiting = chatFrames([{ id: "u1", type: "user", text: "Generate AI viral videos" }, { id: "q1", type: "question", question }], plan, false, {

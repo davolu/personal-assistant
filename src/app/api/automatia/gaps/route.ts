@@ -1,5 +1,6 @@
 import { selfOptions } from "@/lib/automatia-self";
-import { askForField, enumDecision, fieldDescriptions, fieldGaps, inputProperties, isSelfField, namedLogin, normalizeListedTool } from "@/lib/automatia-live";
+import { askForField, catalogFromRaw, chooseProducer, enumDecision, fieldDescriptions, fieldGaps, inputProperties, isSelfField, namedLogin, normalizeListedTool, type CatalogTool } from "@/lib/automatia-live";
+import { classifyEffect } from "@/assistant/policy";
 import { getSession } from "@/lib/session";
 import { toolkitComposioSlug } from "@/lib/toolkits";
 
@@ -54,11 +55,30 @@ export async function POST(request: Request) {
           continue;
         }
       }
+      if (gap.pick && step.tool && classifyEffect(step.tool) === "read" && process.env.COMPOSIO_API_KEY) {
+        const catalog = await catalogFor(step.tool);
+        const description = schema.descriptions[gap.field.toLowerCase()] ?? "";
+        if (chooseProducer(catalog, { name: gap.field, description })) continue;
+      }
       gaps.push({ step_id: step.id, field: gap.field, pick: gap.pick, label, app: { slug: step.appSlug, name: step.appName } });
       if (gaps.length >= 8) return Response.json({ gaps, filled }, { headers });
     }
   }
   return Response.json({ gaps, filled }, { headers });
+}
+
+async function catalogFor(tool: string): Promise<CatalogTool[]> {
+  const toolkit = tool.split("_")[0]?.toLowerCase() ?? "";
+  if (!toolkit) return [];
+  try {
+    const { Composio } = await import("@composio/core");
+    const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+    const raw = (await composio.tools.getRawComposioTools({ toolkits: [toolkit], limit: 80 })) as unknown;
+    const list = Array.isArray(raw) ? raw : [];
+    return list.map((item) => catalogFromRaw(item)).filter((item): item is CatalogTool => item !== null);
+  } catch {
+    return [];
+  }
 }
 
 async function toolSchema(tool: string): Promise<{ required: string[]; descriptions: Record<string, string>; properties: Record<string, unknown> }> {
