@@ -1136,6 +1136,7 @@ function PickAnswer({
             .then(async (response) => (response.ok ? response.json() : null) as Promise<{ value?: string; label?: string } | null>)
             .then((data) => {
               if (data?.value) onAnswer(question, data.value, data.label || data.value);
+              else setCreateLabel("");
             })
             .catch(() => undefined);
         }}
@@ -1162,7 +1163,24 @@ function PickAnswer({
             ))}
           </div>
           {createLabel && (
-            <button type="button" className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60" disabled={disabled} onClick={() => setMode("link")}>
+            <button
+              type="button"
+              className="min-h-11 rounded-full bg-yellow px-3 text-sm font-semibold text-ink disabled:opacity-60"
+              disabled={disabled}
+              onClick={() => {
+                void fetch("/api/automatia/options", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ action: "create", toolkit: toolkit.slug, name: toolkit.name, field: question.field, label: question.label, request: suggestion }),
+                })
+                  .then(async (response) => (response.ok ? response.json() : null) as Promise<{ value?: string; label?: string } | null>)
+                  .then((data) => {
+                    if (data?.value) onAnswer(question, data.value, data.label || data.value);
+                    else setCreateLabel("");
+                  })
+                  .catch(() => setCreateLabel(""));
+              }}
+            >
               {createLabel}
             </button>
           )}

@@ -92,6 +92,14 @@ test("a list tool with id and name beats a write and a child list", () => {
   assert.equal(chooseListTool([sheets, child, update], { field: "spreadsheet_id", label: "Which spreadsheet?" })?.slug, sheets.slug);
   assert.equal(chooseListTool([update], { field: "spreadsheet_id", label: "Which spreadsheet?" }), null);
   assert.equal(chooseListTool([sheets], { field: "markdown_text", label: "What should the message say?" }), null);
+  const pages: ListedTool = { slug: "APP_SEARCH_PAGE", description: "Search pages", required: [], queryArg: "query", outputHasIdentity: true };
+  const comments: ListedTool = { slug: "APP_LIST_COMMENTS", description: "List comments", required: [], queryArg: "query", outputHasIdentity: true };
+  assert.equal(chooseListTool([comments, pages], { field: "parent_id", label: "Which parent?" })?.slug, pages.slug);
+  const nested: ListedTool = { slug: "APP_CREATE_PAGE", description: "Create a page under a parent", required: ["parent_id"], queryArg: null, outputHasIdentity: false };
+  const free: ListedTool = { slug: "APP_CREATE_PAGE", description: "Create a page", required: ["title"], queryArg: null, outputHasIdentity: false };
+  assert.equal(chooseCreateTool([nested], "parent_id"), null);
+  assert.equal(chooseCreateTool([free], "page_id")?.slug, free.slug);
+  assert.equal(idFromLink("https://example.com/AI-agents-for-beginners-1234567890abcdef1234567890abcdef"), "12345678-90ab-cdef-1234-567890abcdef");
 });
 
 test("options come from id and name pairs anywhere in the payload", () => {
