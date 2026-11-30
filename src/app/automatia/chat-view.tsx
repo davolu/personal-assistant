@@ -212,8 +212,9 @@ export function ChatView({
           }
           if (frame.type === "choices") {
             return (
-              <div key={frame.key} data-choice-cards>
+              <div key={frame.key} data-choice-cards className="flex flex-col gap-2">
                 <ChoiceCards needs={frame.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name)} onConnect={onConnect} />
+                {plan && <button type="button" className="btn-ink self-start disabled:opacity-60" disabled={loading} onClick={() => onRun(approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id))}>Run</button>}
               </div>
             );
           }
@@ -910,7 +911,7 @@ function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullabl
               return (
                 <button key={app.slug} type="button" aria-pressed={chosen} data-choice={app.slug} className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${chosen ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled || Boolean(need.picked && !chosen)} onClick={() => (app.connected ? onPick(need.id, app.slug, app.name) : onConnect({ slug: app.slug, name: app.name, logo: null }))}>
                   {app.name}
-                  {chosen || app.connected ? " ✓" : " · Connect"}
+                  {chosen || app.connected ? " ✓" : app.signedOut ? " · Sign in" : " · Connect"}
                 </button>
               );
             })}

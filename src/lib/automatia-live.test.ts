@@ -162,8 +162,9 @@ test("a run checks once, passes data along, and stops on a friendly failure", as
   assert.match(events[2]?.text ?? "", /Working in Google Sheets/);
   assert.match(events[3]?.text ?? "", /took too long/);
   assert.equal(events.some((event) => event.status === "done" && event.text.startsWith("Done in Google")), false);
-  assert.equal(publicRunError("bad api key sk-secret"), "That step didn't go through. Nothing after it ran.");
-  assert.equal(publicRunError("Slack API error: channel_not_found"), "That step didn't go through. Nothing after it ran.");
+  assert.equal(publicRunError("bad api key sk-secret"), "That didn't go through. Nothing after it ran.");
+  assert.equal(publicRunError("Slack API error: channel_not_found"), "That didn't go through. Nothing after it ran.");
+  assert.equal(publicRunError("401 unauthorized", { app: "Instagram" }), "Instagram needs you to sign in again.");
   assert.equal(publicRunError("Missing required parameter video_id", { app: "YouTube", tool: "YOUTUBE_LIST_COMMENTS", title: "List comments" }), "YouTube needs a video to read comments from.");
   assert.match(doneLine({ kind: "action", appName: "Google Sheets", tool: "GOOGLESHEETS_VALUES_UPDATE", title: "Add spreadsheet row" }, { updatedRows: 3, name: "Invoices" }), /Added 3 rows to Invoices/);
 });

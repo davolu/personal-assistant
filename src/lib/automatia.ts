@@ -417,7 +417,7 @@ export type ChatContext = {
   runBlock?: string;
 };
 
-export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean }[]; picked?: string };
+export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean }[]; picked?: string };
 
 export type PlanApp = { slug: string; name: string; logo: string | null };
 
@@ -968,11 +968,7 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
     }
     if (entry.type === "user") {
       frames.push({ type: "user", text: entry.text, small: entry.small });
-      if (!entry.small && waitingToConnect && plan) {
-        const gate = connectFrameForRun(plan, context?.connections);
-        if (gate) frames.push(gate);
-      }
-      if (!placed && plan && !entry.small && plan.steps.length > 0 && !hasAssistant && !waitingToConnect) {
+      if (!placed && plan && !entry.small && plan.steps.length > 0 && !hasAssistant) {
         frames.push({ type: "assistant", text: assistantOpening(plan) });
         placed = true;
       }
@@ -994,15 +990,16 @@ export function chatFrames(log: ChatLogEntry[], plan: Plan | null, loading: bool
     }
     frames.push(entry);
   }
-  if (plan && !placed && !hasAssistant && !waitingToConnect) frames.push({ type: "assistant", text: plan.steps.length > 0 ? assistantOpening(plan) : blockedMessage(plan) });
+  if (plan && !placed && !hasAssistant) frames.push({ type: "assistant", text: plan.steps.length > 0 ? assistantOpening(plan) : blockedMessage(plan) });
   const cancelled = plan?.status === "cancelled";
-  const holdCard = context?.stage === "choose" || context?.stage === "gaps" || context?.stage === "confirm" || context?.stage === "run" || context?.stage === "done" || context?.stage === "fix";
-  const gate = plan && !active && !cancelled && !blocksSteps(plan) ? connectFrameForRun(plan, context?.connections) : null;
+  const hasChoices = frames.some((frame) => frame.type === "choices");
+  const holdCard = hasChoices || context?.stage === "choose" || context?.stage === "gaps" || context?.stage === "confirm" || context?.stage === "run" || context?.stage === "done" || context?.stage === "fix";
+  const gate = !hasChoices && plan && !cancelled && !blocksSteps(plan) ? connectFrameForRun(plan, context?.connections) : null;
   const alreadyConnectedPrompt = frames.some((frame) => frame.type === "connect");
   const showGate = Boolean(gate) && !alreadyConnectedPrompt && context?.stage !== "run" && context?.stage !== "done" && context?.stage !== "fix";
   if (showGate && gate) frames.push(gate);
-  else if (plan && !active && !cancelled && !blocksSteps(plan) && !holdCard) frames.push({ type: "action" });
-  else if (plan && !active && !cancelled && !blocksSteps(plan) && (context?.stage === "confirm" || context?.approving) && !showGate) frames.push({ type: "approve" });
+  else if (!hasChoices && plan && !active && !cancelled && !blocksSteps(plan) && !holdCard) frames.push({ type: "action" });
+  else if (!hasChoices && plan && !active && !cancelled && !blocksSteps(plan) && (context?.stage === "confirm" || context?.approving) && !showGate) frames.push({ type: "approve" });
   frames.push(...runs);
   if (context?.fix) frames.push({ type: "fix", ask: context.fix });
   else if (context?.gap && !showGate && !waitingToConnect) frames.push({ type: "gap", ask: context.gap });

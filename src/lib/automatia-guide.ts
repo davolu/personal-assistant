@@ -1,5 +1,5 @@
 import { textSimilarity } from "@/assistant/memory";
-import type { Plan, Step } from "@/lib/automatia";
+import type { ChoiceNeed, Plan, Step } from "@/lib/automatia";
 
 export type GuideStep = { title?: string; text?: string; tool?: string | null; kind?: string; app?: { name?: string } | null };
 
@@ -20,28 +20,45 @@ export function scheduleLine(request: string): string {
   return `This will run ${match[0].replace(/\s+/g, " ").trim()}.`;
 }
 
-export function capabilityLine(step: GuideStep): string {
-  const app = step.app?.name?.trim() ?? "";
-  const raw = `${step.title ?? ""} ${step.text ?? ""}`.replace(/\b[A-Z][A-Z0-9_]{3,}\b/g, " ");
-  const stripped = app ? raw.replace(new RegExp(app.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "ig"), " ") : raw;
-  const words = stripped.replace(/[^A-Za-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim();
-  if (/\b(fetch|check|read|get|list|search)\b/i.test(words)) return `grabbing ${nounFrom(words)}`;
-  if (/\b(creat|mak|add|save|writ)\w*/i.test(words)) return `making ${nounFrom(words)}`;
-  if (/\b(post|publish|share|send)\b/i.test(words)) return `sending ${nounFrom(words)}`;
-  const lower = words.charAt(0).toLowerCase() + words.slice(1);
-  return lower || "that";
+const TECHNICAL = /\b(deprecated|pagination|cursor|endpoint|schema|enum|graph api|parent_id)\b|[A-Za-z0-9]+_[A-Za-z0-9_]+|\b[A-Z]{2,}[A-Z0-9]*_[A-Z0-9_]+\b/i;
+
+/** True when copy would show a tool, a field, or an API term to a person. */
+export function looksTechnical(text: string): boolean {
+  return TECHNICAL.test(text);
 }
 
-function nounFrom(words: string): string {
-  const cleaned = words.replace(/\b(fetch|check|read|get|list|search|create|created|make|making|add|save|write|post|publish|share|send|a|an|the|my|your|new|latest)\b/gi, " ").replace(/\s+/g, " ").trim();
-  return cleaned ? `your ${cleaned}` : "that";
+const NOUN_STOP = new Set(["save", "saved", "get", "got", "grab", "latest", "the", "and", "for", "with", "from", "into", "your", "that", "this", "new", "put", "add", "make", "check", "send", "post", "share", "write", "please", "just", "then", "will", "start"]);
+
+export function requestNouns(request: string, appNames: string[] = []): string[] {
+  const app = new Set(appNames.flatMap((name) => name.toLowerCase().split(/[^a-z0-9]+/)).filter((word) => word.length > 2));
+  return [...new Set(request.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 3 && !NOUN_STOP.has(word) && !app.has(word) && !looksTechnical(word)))];
+}
+
+export function spokenAction(request: string, appName: string, read: boolean, appNames: string[] = []): { by: string; next: string } {
+  const nouns = requestNouns(request, appNames.length ? appNames : [appName]);
+  const object = nouns[0] || "that";
+  const place = appName.trim() || "place";
+  if (read) return { by: `grabbing your ${object}`, next: `grab your ${object}` };
+  return { by: `putting the ${object} in a new ${place}`, next: `put the ${object} in a new ${place}` };
+}
+
+export function capabilityLine(step: GuideStep, request = ""): string {
+  const app = step.app?.name?.trim() ?? "";
+  const read = /\b(fetch|check|read|get|list|search)\b/i.test(`${step.tool ?? ""} ${looksTechnical(step.title ?? "") ? "" : step.title ?? ""}`);
+  return spokenAction(request, app, read, [app]).by;
 }
 
 export function friendlyReply(input: { request?: string; steps: GuideStep[]; choice?: { need: string; options: string[]; connected?: string } }, seed = 0): string {
   const work = input.steps.filter((step) => step.kind !== "trigger" && !isContentStep(step));
   const opener = pick(OPENERS, seed);
-  const actions = work.map(capabilityLine).filter(Boolean);
-  let body = actions.length === 0 ? "I'll take care of it." : actions.length === 1 ? `I'll start by ${actions[0]}.` : `I'll start by ${actions[0]}, then I'll ${actions.slice(1).join(", then I'll ")}.`;
+  const request = input.request ?? "";
+  const appNames = work.map((step) => step.app?.name?.trim() ?? "").filter(Boolean);
+  const actions = work.map((step) => spokenAction(request, step.app?.name?.trim() ?? "", isReadStep(step), appNames));
+  let body = actions.length === 0 ? "I'll take care of it." : actions.length === 1 ? `I'll start by ${actions[0]?.by}.` : `I'll start by ${actions[0]?.by}, then I'll ${actions.slice(1).map((item) => item.next).join(", then I'll ")}.`;
+  if (looksTechnical(body) || /\bI'll (making|grabbing|putting)\b/i.test(body)) {
+    const plain = request.replace(TECHNICAL, " ").replace(/\s+/g, " ").trim();
+    body = plain ? `I'll ${plain.charAt(0).toLowerCase()}${plain.slice(1)}.` : "I'll take care of that.";
+  }
   if (input.choice && input.choice.options.length >= 2) {
     const [first, second] = input.choice.options;
     const connected = input.choice.connected ? ` ${input.choice.connected}'s already connected.` : "";
@@ -56,8 +73,22 @@ export function friendlyReplyForPlan(plan: Plan, seed = 0): string {
   return friendlyReply({ request: plan.request, steps: plan.steps.map(asGuide) }, seed);
 }
 
+export function choiceNeedsFromPlan(plan: Plan, signedOut = false): ChoiceNeed[] {
+  return plan.steps.filter((step) => step.kind !== "trigger" && !isContentStep(step)).flatMap((step) => {
+    const name = step.app?.name?.trim();
+    if (!name) return [];
+    return [{ id: step.id, text: capabilityLine(step, plan.request ?? ""), apps: [{ slug: step.app?.slug || name, name, connected: false, signedOut }] }];
+  });
+}
+
 export function planNeeds(plan: Plan): { id: string; text: string }[] {
-  return plan.steps.filter((step) => step.kind !== "trigger" && !isContentStep(step)).map((step) => ({ id: step.id, text: capabilityLine(step) }));
+  return plan.steps.filter((step) => step.kind !== "trigger" && !isContentStep(step)).map((step) => ({ id: step.id, text: capabilityLine(step, plan.request ?? "") }));
+}
+
+function isReadStep(step: GuideStep): boolean {
+  const title = looksTechnical(`${step.title ?? ""} ${step.text ?? ""}`) ? "" : `${step.title ?? ""} ${step.text ?? ""}`;
+  const slug = (step.tool ?? "").replace(/[_-]+/g, " ");
+  return /\b(fetch|check|read|get|list|search)\b/i.test(`${slug} ${title}`);
 }
 
 export type ToolkitCandidate = { slug: string; name: string; connected?: boolean };
