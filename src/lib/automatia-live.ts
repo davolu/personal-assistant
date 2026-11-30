@@ -1,6 +1,7 @@
 /** Server-side Automatia execution helpers. No secrets and no network. */
 
 import { textSimilarity } from "@/assistant/memory";
+import { looksTechnical, spokenAction } from "@/lib/automatia-guide";
 import { classifyEffect } from "@/assistant/policy";
 import { tokens } from "@/assistant/util";
 import type { Plan } from "@/lib/automatia";
@@ -140,6 +141,7 @@ export function catalogFromRaw(raw: unknown): CatalogTool | null {
 /** Prefer a tool the request can actually run. An unmet required id counts against the current one. */
 export function bestCatalogTool(request: string, tools: CatalogTool[]): CatalogTool | null {
   const ranked = tools
+    .filter((tool) => !isRetired(tool.description))
     .map((tool) => ({ tool, unmet: unmetIds(tool).length, score: toolScore(request, tool) }))
     .filter((item) => item.score > 0)
     .sort((a, b) => a.unmet - b.unmet || b.score - a.score || a.tool.slug.localeCompare(b.tool.slug));
@@ -153,7 +155,7 @@ export function preferTool(request: string, tools: CatalogTool[], current: strin
   const unmetNow = unmetIds(now).length;
   if (unmetNow === 0) return null;
   const ranked = tools
-    .filter((tool) => tool.slug !== current && classifyEffect(tool.slug) === effect && unmetIds(tool).length < unmetNow)
+    .filter((tool) => tool.slug !== current && !isRetired(tool.description) && classifyEffect(tool.slug) === effect && unmetIds(tool).length < unmetNow)
     .map((tool) => ({ tool, score: toolScore(request, tool) }))
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score || a.tool.slug.localeCompare(b.tool.slug));
@@ -166,7 +168,7 @@ export function chooseProducer(tools: CatalogTool[], missing: { name: string; de
   if (!wanted) return null;
   const ranked = tools
     .filter((tool) => !tool.inputs.some((field) => field.required && field.name.toLowerCase() === missing.name.toLowerCase()))
-    .filter((tool) => unmetIds(tool).length === 0 && classifyEffect(tool.slug) === "read")
+    .filter((tool) => !isRetired(tool.description) && unmetIds(tool).length === 0 && classifyEffect(tool.slug) === "read")
     .map((tool) => ({ tool, score: producerScore(wanted, tool) }))
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score || a.tool.slug.localeCompare(b.tool.slug));
@@ -216,8 +218,9 @@ export function adjustPlannedTools(data: unknown, request: string, catalogs: Rec
     const toolkit = step.tool.split("_")[0]?.toLowerCase() ?? "";
     const next = preferTool(request, catalogs[toolkit] ?? [], step.tool);
     if (!next) return step;
-    const sentence = next.description.split(/[.!?]/)[0]?.trim() || next.slug;
-    return { ...step, tool: next.slug, title: sentence.slice(0, 160), missing: unmetIds(next).map((field) => field.name) };
+    const read = /\b(get|list|search|fetch|find|read)\b/i.test(next.slug.replace(/[_-]+/g, " "));
+    const title = spokenAction(request, "", read).next;
+    return { ...step, tool: next.slug, title: title.slice(0, 160), missing: unmetIds(next).map((field) => field.name) };
   });
   const ui = Array.isArray(data.ui)
     ? data.ui.flatMap((piece) => {
@@ -254,7 +257,7 @@ export function adjustPlannedTools(data: unknown, request: string, catalogs: Rec
 export function chooseListTool(tools: ListedTool[], hint: { field: string; label?: string; help?: string | null }): ListedTool | null {
   const nouns = fieldSearchNouns(hint.field, hint.label ?? "", hint.help);
   if (nouns.length === 0) return null;
-  const eligible = tools.filter((tool) => isListTool(tool.slug) && tool.required.every((name) => name === tool.queryArg));
+  const eligible = tools.filter((tool) => isListTool(tool.slug) && !isRetired(tool.description) && tool.required.every((name) => name === tool.queryArg));
   const identified = eligible.filter((tool) => tool.outputHasIdentity);
   const pool = identified.length > 0 ? identified : eligible;
   let best: { tool: ListedTool; score: number } | null = null;
@@ -435,9 +438,10 @@ export function filterSince(data: unknown, start: Date): unknown {
 }
 
 export function plainMissing(app: string, field: string, tool: string | null = "", title = ""): string {
-  const noun = field.replace(/_ids?$/i, "").replace(/[_-]+/g, " ").trim() || "item";
-  const purpose = /comment/i.test(`${tool} ${title}`) ? "to read comments from" : "before I can continue";
-  return `${app || "That app"} needs a ${noun} ${purpose}.`;
+  const noun = field.replace(/_ids?$/i, "").replace(/[_-]+/g, " ").trim();
+  const everyday = noun && !/deprecated|pagination|cursor|schema|enum/i.test(noun) ? noun : "item";
+  const purpose = /comment/i.test(`${title}`) ? "to read comments from" : "before I can continue";
+  return `${app || "That app"} needs a ${everyday} ${purpose}.`;
 }
 
 const ROW_FIELD = /^(values|rows|cells|table)$/i;
@@ -513,7 +517,7 @@ export function chooseAppendTool(tools: ListedTool[]): ListedTool | null {
 
 export function chooseCreateTool(tools: ListedTool[], field: string): ListedTool | null {
   const nouns = hintTokens(field, "", null);
-  const eligible = tools.filter((tool) => /(^|_)CREATE(_|$)/.test(tool.slug.toUpperCase()) && classifyEffect(tool.slug) !== "read" && !createNeedsSameId(tool, field));
+  const eligible = tools.filter((tool) => !isRetired(tool.description) && /(^|_)CREATE(_|$)/.test(tool.slug.toUpperCase()) && classifyEffect(tool.slug) !== "read" && !createNeedsSameId(tool, field));
   let best: { tool: ListedTool; score: number } | null = null;
   for (const tool of eligible) {
     const score = scoreTool(tool, nouns);
@@ -761,8 +765,8 @@ export function askForField(field: string, app: string, description = "", action
     return posting ? `Which ${app} ${noun} should I post to?` : `Which ${app} ${noun} should I use?`;
   }
   const noun = field.replace(/_id$/i, "").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim() || "one";
-  if (isIdField(field, "", description)) return `Which ${noun} in ${app}?`;
-  return `What ${noun} should I use?`;
+  const line = isIdField(field, "", description) ? `Which ${noun} in ${app}?` : `What ${noun} should I use?`;
+  return looksTechnical(line) ? `Which one in ${app} should I use?` : line;
 }
 
 function selfNoun(field: string, description: string): string {
@@ -959,12 +963,13 @@ export function publicRunError(error: unknown, hint?: { app?: string; tool?: str
   const text = raw.replace(/\s+/g, " ").trim();
   const named = text.match(/\b([a-z][a-z0-9]*_id)\b/i)?.[1] || text.match(/\b([a-z]+Id)\b/)?.[1]?.replace(/Id$/, "_id");
   if (named && /required|missing|must|need/i.test(text)) return plainMissing(hint?.app || "That app", named, hint?.tool, hint?.title);
-  if (!text) return "That step didn't go through. Nothing after it ran.";
-  if (/api[_-]?key|x-api-key|bearer |secret|\bsk-|composio_api|\btoken\b/i.test(text)) return "That step didn't go through. Nothing after it ran.";
-  if (/not connected|no_connection|connected account|initiate a connection/i.test(text)) return "Connect the app first, then try again.";
+  const app = hint?.app || "That app";
+  if (!text || /api[_-]?key|x-api-key|bearer |secret|\bsk-|composio_api|\btoken\b/i.test(text)) return "That didn't go through. Nothing after it ran.";
+  if (/429|quota|rate limit/i.test(text)) return `${app} is busy right now. Try again in a little while.`;
+  if (/401|403|unauthor|auth|invalid_grant/i.test(text)) return `${app} needs you to sign in again.`;
+  if (/not connected|no_connection|connected account|initiate a connection/i.test(text)) return `${app} needs to be connected first.`;
   if (/timeout|timed out|aborted/i.test(text)) return "That took too long. Nothing after it ran.";
-  if (/[a-z]+_[a-z0-9_]+/.test(text) || text.length > 160 || /[{}[\]]/.test(text)) return "That step didn't go through. Nothing after it ran.";
-  return text;
+  return "That didn't go through. Nothing after it ran.";
 }
 
 export function safeErrorDetail(error: unknown): string {
@@ -1222,6 +1227,7 @@ function describeStep(step: { appName: string; title: string; tool?: string | nu
   if (content && target) return `send "${clip(content, 80)}" to ${target} in ${step.appName}`;
   if (target) return `${step.title.charAt(0).toLowerCase()}${step.title.slice(1)} in ${target}`;
   if (read) return `check ${step.appName}`;
+  if (/\bdeprecated\b|[A-Z][A-Z0-9]+_[A-Z0-9_]+|pagination|cursor/i.test(step.title)) return `use ${step.appName}`;
   const title = step.title.charAt(0).toLowerCase() + step.title.slice(1);
   return `${title} in ${step.appName}`;
 }
@@ -1376,8 +1382,39 @@ function identityInput(field: CatalogField): boolean {
 }
 
 function toolScore(request: string, tool: CatalogTool): number {
-  const parts = [tool.slug.replace(/_/g, " "), (tool.description.split(/[.!?]/)[0] ?? tool.description).slice(0, 240), ...tool.inputs.slice(0, 6).map((field) => `${field.name} ${field.description.slice(0, 120)}`)];
-  return parts.reduce((best, part) => Math.max(best, textSimilarity(request, part)), 0);
+  if (isRetired(tool.description)) return 0;
+  const wanted = objectNouns(request);
+  const hay = `${tool.description} ${tool.outputs.map((field) => `${field.name} ${field.description}`).join(" ")}`;
+  const words = new Set(hay.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 3));
+  let hits = 0;
+  for (const noun of wanted) {
+    const stem = noun.replace(/s$/, "");
+    if ([...words].some((word) => word === noun || word === stem || (stem.length >= 4 && (word.startsWith(stem) || stem.startsWith(word))))) hits += 1;
+  }
+  const base = wanted.length ? hits / wanted.length : textSimilarity(request, hay);
+  const primary = primaryObject(tool);
+  const mentioned = wanted.some((noun) => noun === primary || noun.replace(/s$/, "") === primary.replace(/s$/, ""));
+  if (primary && !mentioned) return base * 0.2;
+  return base;
+}
+
+function isRetired(description: string): boolean {
+  return /\bdeprecated\b/i.test(description);
+}
+
+function objectNouns(text: string): string[] {
+  const stop = new Set(["save", "latest", "your", "with", "from", "this", "that", "into", "have", "will", "page", "account", "business", "instead", "use", "using", "tool", "action", "data", "list", "fetch", "search", "create", "make", "send", "post"]);
+  return text.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 3 && !stop.has(word) && !/\b(deprecated|pagination|cursor|endpoint|schema)\b/.test(word));
+}
+
+function primaryObject(tool: CatalogTool): string {
+  const counts = new Map<string, number>();
+  for (const word of objectNouns(`${tool.description} ${tool.outputs.map((field) => field.name).join(" ")}`)) counts.set(word, (counts.get(word) ?? 0) + 1);
+  for (const field of tool.outputs) {
+    const name = field.name.toLowerCase().replace(/_id$/, "");
+    if (name.length > 3) counts.set(name, (counts.get(name) ?? 0) + 3);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ?? "";
 }
 
 function namesTool(text: string, slug: string): boolean {

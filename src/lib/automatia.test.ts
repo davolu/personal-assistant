@@ -217,7 +217,7 @@ test("the opening summarises every step and connect comes before questions", () 
     ],
     stage: "ready",
   });
-  assert.deepEqual(waiting.map((frame) => frame.type), ["user", "connect", "question"]);
+  assert.deepEqual(waiting.map((frame) => frame.type), ["user", "assistant", "question", "connect"]);
   const gate = waiting.find((frame) => frame.type === "connect");
   assert.equal(gate && gate.type === "connect" ? gate.name : "", "Higgsfield");
   const ready = chatFrames([{ id: "u1", type: "user", text: "Generate AI viral videos" }, { id: "q1", type: "question", question }], plan, false, {

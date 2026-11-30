@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { friendlyReply, planNeeds, runBlock, sensitiveLine } from "@/lib/automatia-guide";
+import { choiceNeedsFromPlan, friendlyReply, planNeeds, runBlock, sensitiveLine } from "@/lib/automatia-guide";
 import { connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
 
@@ -707,14 +707,15 @@ export function AutomatiaClient() {
     }
     let stop = false;
     void fetch("/api/automatia/capabilities", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ needs: asked }) })
-      .then(async (response) => (response.ok ? response.json() : { needs: [] }))
-      .then((data: { needs?: { id?: string; text?: string; apps?: { slug?: string; name?: string; connected?: boolean }[] }[] }) => {
+      .then(async (response) => (response.ok ? response.json() : { needs: [], signedOut: response.status === 401 }))
+      .then((data: { needs?: { id?: string; text?: string; apps?: { slug?: string; name?: string; connected?: boolean; signedOut?: boolean }[] }[]; signedOut?: boolean }) => {
         if (stop) return;
-        const next = (data.needs ?? []).flatMap((item) => {
+        const parsed = (data.needs ?? []).flatMap((item) => {
           if (!item.id || !item.text) return [];
-          const apps = (item.apps ?? []).flatMap((app) => (app.slug && app.name ? [{ slug: app.slug, name: app.name, connected: app.connected === true }] : []));
+          const apps = (item.apps ?? []).flatMap((app) => (app.slug && app.name ? [{ slug: app.slug, name: app.name, connected: app.connected === true, signedOut: app.signedOut === true || data.signedOut === true }] : []));
           return [{ id: item.id, text: item.text, apps }];
         });
+        const next = parsed.some((item) => item.apps.length > 0) ? parsed : choiceNeedsFromPlan(plan, data.signedOut === true);
         setNeeds(next);
         if (next.some((item) => item.apps.length > 0)) {
           setLog((entries) => {
@@ -728,13 +729,12 @@ export function AutomatiaClient() {
             return copy;
           });
         }
-        if (next.every((item) => item.apps.length === 0)) {
-          setLog((entries) => withPlan(entries, plan));
-          setStage(activeQuestion(plan) ? "ready" : "gaps");
-        }
       })
       .catch(() => {
-        if (!stop) setStage(activeQuestion(plan) ? "ready" : "gaps");
+        if (stop) return;
+        const next = choiceNeedsFromPlan(plan, true);
+        setNeeds(next);
+        if (next.some((item) => item.apps.length > 0)) setLog((entries) => (entries.some((entry) => entry.type === "choices") ? entries : [...entries, { id: nextId("choices"), type: "choices", needs: next }]));
       });
     return () => {
       stop = true;
