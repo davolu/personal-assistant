@@ -4,7 +4,8 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { choiceNeedsFromPlan, friendlyReply, planNeeds, runBlock, sensitiveLine } from "@/lib/automatia-guide";
+import { applyPace, choiceNeedsFromPlan, friendlyReply, initialPace, planNeeds, runBlock, sensitiveLine, settlePace, tickPace, type PaceState } from "@/lib/automatia-guide";
+import { planConnect } from "@/lib/connect-flow";
 import { connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
 
@@ -42,7 +43,9 @@ export function AutomatiaClient() {
   const [gap, setGap] = useState<FieldAsk | null>(null);
   const [fix, setFix] = useState<FieldAsk | null>(null);
   const [confirmText, setConfirmText] = useState("");
-  const [needs, setNeeds] = useState<{ id: string; text: string; apps: { slug: string; name: string; connected?: boolean }[]; picked?: string }[]>([]);
+  const [needs, setNeeds] = useState<{ id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean }[]; picked?: string }[]>([]);
+  const [pace, setPace] = useState<PaceState | null>(null);
+  const [showRun, setShowRun] = useState(false);
   const outputsRef = useRef<Record<string, unknown>>({});
   const [stepRunning, setStepRunning] = useState(false);
   const [connections, setConnections] = useState<AppConnection[] | null>(null);
@@ -91,7 +94,7 @@ export function AutomatiaClient() {
     let updated = entries;
     const opening = friendlyReply({ request: next.request, steps: next.steps });
     const assistantIndex = updated.findIndex((entry) => entry.type === "assistant");
-    if (opening && assistantIndex < 0) updated = [...updated, { id: nextId("assistant"), type: "assistant", text: opening }];
+    if (opening && assistantIndex < 0) updated = [...updated, { id: "opening", type: "assistant", text: "" }];
     const change = changeMessage(next);
     if (change && !updated.some((entry) => entry.type === "change" && entry.text === change)) {
       updated = [...updated, { id: nextId("change"), type: "change", text: change }];
@@ -631,7 +634,13 @@ export function AutomatiaClient() {
   }, [plan]);
 
   async function connectApp(app: PlanApp) {
-    const tab = window.open("about:blank", "_blank");
+    const known = (connections ?? []).find((item) => item.slug === app.slug || item.name === app.name);
+    const early = planConnect({ signedOut: known?.status === "signedout", status: known?.status === "signedout" ? 401 : 0, slug: app.slug });
+    if (early.signIn && !early.openBlank) {
+      window.location.assign(early.signIn);
+      return;
+    }
+    const tab = early.openBlank || known?.status !== "signedout" ? window.open("about:blank", "_blank") : null;
     setConnections((current) => mergeConnection(current, app, "pending"));
     const response = await fetch("/api/automatia/connect", {
       method: "POST",
@@ -639,9 +648,11 @@ export function AutomatiaClient() {
       body: JSON.stringify({ action: "start", app: { slug: app.slug, name: app.name } }),
     });
     const data = (await response.json().catch(() => null)) as { status?: string; url?: string; fields?: { name?: string; label?: string }[]; alternatives?: { slug?: string; name?: string }[] } | null;
-    if (response.status === 401) {
+    const decision = planConnect({ signedOut: false, status: response.status, url: data?.url, secret: data?.status === "secret", slug: app.slug });
+    if (decision.signIn) {
       tab?.close();
       setConnections((current) => mergeConnection(current, app, "signedout"));
+      window.location.assign(decision.signIn);
       return;
     }
     if (data?.status === "secret") {
@@ -672,7 +683,7 @@ export function AutomatiaClient() {
     }
     tab?.close();
     setConnections((current) => mergeConnection(current, app, "needed"));
-    pushNote("error", "I couldn't open the connection. Try again.");
+    if (decision.retry) pushNote("error", "I couldn't open the connection. Try again.");
   }
 
   async function submitSecret(app: PlanApp, values: Record<string, string>) {
@@ -717,41 +728,66 @@ export function AutomatiaClient() {
         });
         const next = parsed.some((item) => item.apps.length > 0) ? parsed : choiceNeedsFromPlan(plan, data.signedOut === true);
         setNeeds(next);
-        if (next.some((item) => item.apps.length > 0)) {
-          setLog((entries) => {
-            const index = entries.findIndex((entry) => entry.type === "choices");
-            if (index < 0) return [...entries, { id: nextId("choices"), type: "choices", needs: next }];
-            const current = entries[index];
-            if (current?.type !== "choices") return entries;
-            const merged = next.map((item) => ({ ...item, picked: current.needs.find((need) => need.id === item.id)?.picked }));
-            const copy = [...entries];
-            copy[index] = { ...current, needs: merged };
-            return copy;
-          });
-        }
+        setPace((current) => {
+          if (!current) return current;
+          return {
+            ...current,
+            steps: current.steps.map((step) => {
+              const found = next.find((item) => item.id === step.id);
+              return found && found.apps.length > 0 ? { ...step, apps: found.apps } : step;
+            }),
+          };
+        });
       })
       .catch(() => {
-        if (stop) return;
-        const next = choiceNeedsFromPlan(plan, true);
-        setNeeds(next);
-        if (next.some((item) => item.apps.length > 0)) setLog((entries) => (entries.some((entry) => entry.type === "choices") ? entries : [...entries, { id: nextId("choices"), type: "choices", needs: next }]));
+        if (!stop) setNeeds(choiceNeedsFromPlan(plan, true));
       });
     return () => {
       stop = true;
     };
   }, [stage, plan]);
 
+  useEffect(() => {
+    const signedOut = (connections ?? []).some((item) => item.status === "signedout");
+    if (!signedOut) return;
+    setPace((current) => {
+      if (!current || current.steps.every((step) => step.apps.every((app) => app.signedOut))) return current;
+      return { ...current, steps: current.steps.map((step) => ({ ...step, apps: step.apps.map((app) => ({ ...app, signedOut: true })) })) };
+    });
+  }, [connections]);
+
+  useEffect(() => {
+    if (stage !== "choose" || !plan || pace) return;
+    const signedOut = (connections ?? []).some((item) => item.status === "signedout");
+    setPace(initialPace(friendlyReply({ request: plan.request, steps: plan.steps }), choiceNeedsFromPlan(plan, signedOut)));
+  }, [stage, plan, pace, connections]);
+
+  useEffect(() => {
+    if (!pace || pace.shown >= pace.reply.length) return;
+    const timer = window.setTimeout(() => setPace((current) => (current ? tickPace(current) : current)), 40);
+    return () => window.clearTimeout(timer);
+  }, [pace]);
+
+  useEffect(() => {
+    if (!pace) return;
+    setLog((entries) => applyPace(entries, pace) as typeof entries);
+    if (pace.summary) setShowRun(true);
+  }, [pace]);
+
+  useEffect(() => {
+    if (!pace || pace.summary || pace.visible < 1 || pace.shown < pace.reply.length) return;
+    const current = pace.steps[pace.visible - 1];
+    if (current && !current.picked && current.apps.some((app) => app.connected)) setPace(settlePace(pace, current.id));
+  }, [pace]);
+
   async function pickNeed(id: string, slug: string, name: string) {
     if (!slug) {
       setNeeds((current) => current.map((item) => (item.id === id ? { ...item, picked: undefined } : item)));
       return;
     }
-    const next = needs.map((item) => (item.id === id ? { ...item, picked: slug } : item));
+    setPace((current) => (current ? settlePace(current, id) : current));
+    const next = (pace?.steps ?? needs).map((item) => (item.id === id ? { ...item, picked: slug } : item));
     setNeeds(next);
-    setLog((entries) => {
-      const marked = entries.map((entry) => (entry.type === "choices" ? { ...entry, needs: entry.needs.map((item) => (item.id === id ? { ...item, picked: slug } : item)) } : entry));
-      return next.some((item) => item.apps.length > 0 && !item.picked) || !plan ? marked : withPlan(marked, plan);
-    });
     if (!plan || next.some((item) => item.apps.length > 0 && !item.picked)) return;
     let updated = plan;
     for (const item of next) {
@@ -769,7 +805,6 @@ export function AutomatiaClient() {
       };
     }
     setPhase({ name: "ready", plan: updated, request, editing: false, notice: "" });
-    setStage(activeQuestion(updated) ? "ready" : "gaps");
   }
 
   useEffect(() => {
@@ -861,6 +896,7 @@ export function AutomatiaClient() {
     gap,
     fix,
     needs,
+    showRun,
     runBlock: plan ? runBlock(plan.steps.map((step) => ({ ...step, missing: step.missing.filter((field) => !fills.some((fill) => fill.stepId === step.id && fill.field === field)) }))) : "",
   };
 
