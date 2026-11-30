@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readableError } from "@/lib/readable-error";
 import { isComposioConnectUrl } from "@/lib/connect-url";
 import { acceptTypedPick, askedForListener, askForField, confirmLine, fieldGaps } from "@/lib/automatia-live";
-import { applyPace, choiceNeedsFromPlan, friendlyReply, initialPace, noteConnection, planNeeds, runBlock, sensitiveLine, settlePace, tickPace, type PaceState } from "@/lib/automatia-guide";
+import { applyPace, choiceNeedsFromPlan, friendlyReply, noteConnection, paceForLog, planNeeds, runBlock, sensitiveLine, settlePace, tickPace, WORD_MS, type PaceState } from "@/lib/automatia-guide";
 import { planConnect } from "@/lib/connect-flow";
 import { connectedLine, planApps, publicPlannerError, prefersSuggest, isPlanEdit, sessionExpired, activeQuestion, asPlan, asSwapList, changeMessage, isOffer, type AppConnection, type ChatContext, type ChatLogEntry, type FieldAsk, type Plan, type PlanApp, type SwapList, type UiQuestion } from "@/lib/automatia";
 import { ChatView, type Health, type LoadKind } from "./chat-view";
@@ -779,17 +779,21 @@ export function AutomatiaClient() {
   }, [connections]);
 
   useEffect(() => {
-    if (stage !== "choose" || !plan || pace) return;
+    if (!plan || pace) return;
+    const opening = log.find((entry): entry is Extract<ChatLogEntry, { type: "assistant" }> => entry.id === "opening" && entry.type === "assistant");
+    if (!opening) return;
+    const restored = opening.text.trim().length > 0;
+    if (restored && stage !== "choose") return;
     const signedOut = (connections ?? []).some((item) => item.status === "signedout");
-    const base = initialPace(friendlyReply({ request: plan.request, steps: plan.steps }), choiceNeedsFromPlan(plan, signedOut));
-    const alreadySpoken = log.some((entry) => entry.id === "opening" || (entry.type === "assistant" && (entry.text?.length ?? 0) > 0));
-    setPace(alreadySpoken ? { ...base, shown: base.reply.length, visible: base.steps.length > 0 ? 1 : 0 } : base);
+    const steps = stage === "choose" ? choiceNeedsFromPlan(plan, signedOut) : [];
+    const reply = friendlyReply({ request: plan.request, steps: plan.steps });
+    setPace(paceForLog(reply, steps, log));
   }, [stage, plan, pace, connections, log]);
 
   useEffect(() => {
     if (!pace || pace.shown >= pace.reply.length) return;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const timer = window.setTimeout(() => setPace((current) => (current ? tickPace(current, { reducedMotion: reduced }) : current)), reduced ? 0 : 70);
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
+    const timer = window.setTimeout(() => setPace((current) => (current ? tickPace(current, { reducedMotion: reduced }) : current)), reduced ? 0 : WORD_MS);
     return () => window.clearTimeout(timer);
   }, [pace]);
 

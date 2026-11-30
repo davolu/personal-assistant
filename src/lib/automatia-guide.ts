@@ -152,6 +152,36 @@ export function initialPace(reply: string, steps: ChoiceNeed[]): PaceState {
   return { reply, shown: 0, steps, visible: 0, summary: false };
 }
 
+/** One word of the reply. Fast enough to feel typed, slow enough to read. */
+export const WORD_MS = 32;
+
+/**
+ * A brand-new reply starts blank. The chat inserts an opening row with an empty
+ * string before the timer runs, and that placeholder is not a finished message.
+ * A row restored from history already holds its text, so it stays whole.
+ */
+export function paceForLog(reply: string, steps: ChoiceNeed[], log: { id?: string; type?: string; text?: string }[]): PaceState {
+  const opening = log.find((entry) => entry.id === "opening" && entry.type === "assistant");
+  const restored = Boolean(opening && (opening.text ?? "").trim().length > 0);
+  const base = initialPace(reply, steps);
+  if (!restored) return base;
+  return { ...base, shown: reply.length, visible: steps.length > 0 ? 1 : 0 };
+}
+
+/** The reply as it would look after `elapsedMs`, one word per WORD_MS. Reduced motion shows it all. */
+export function revealAt(reply: string, elapsedMs: number, options?: { wordMs?: number; reducedMotion?: boolean }): string {
+  if (options?.reducedMotion === true) return reply;
+  const wordMs = options?.wordMs ?? WORD_MS;
+  if (elapsedMs < wordMs) return "";
+  let shown = 0;
+  let spent = 0;
+  while (shown < reply.length && spent + wordMs <= elapsedMs) {
+    shown = nextTokenEnd(reply, shown);
+    spent += wordMs;
+  }
+  return reply.slice(0, shown);
+}
+
 /** One word, including the space before it, so the reply grows the way a person types. */
 export function nextTokenEnd(text: string, shown: number): number {
   if (shown >= text.length) return text.length;
