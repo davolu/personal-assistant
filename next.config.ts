@@ -61,8 +61,15 @@ const nextConfig: NextConfig = {
     "@langchain/langgraph-checkpoint-postgres",
     "@langchain/core",
     "pg",
+    "@huggingface/transformers",
+    "onnxruntime-node",
+    "onnxruntime-web",
   ],
-  outputFileTracingIncludes: Object.fromEntries(desktopRoutes.map((route) => [route, desktopTrace])),
+  outputFileTracingIncludes: {
+    ...Object.fromEntries(desktopRoutes.map((route) => [route, desktopTrace])),
+    "/api/automatia/templates/route": ["./node_modules/onnxruntime-node/**/*", "./node_modules/onnxruntime-web/**/*", "./node_modules/@huggingface/transformers/**/*"],
+    "/api/automatia/n8n/route": ["./node_modules/onnxruntime-node/**/*", "./node_modules/onnxruntime-web/**/*", "./node_modules/@huggingface/transformers/**/*"],
+  },
   cacheComponents: true,
   partialPrefetching: true,
   turbopack: {

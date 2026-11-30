@@ -1,7 +1,6 @@
 import { readFileSync } from "node:fs";
 import { cosine } from "@/assistant/memory";
 import corpusFile from "@/data/n8n-templates.json";
-import { embedTexts } from "@/lib/n8n-embed";
 
 export type N8nNode = {
   name: string;
@@ -59,6 +58,11 @@ export type TemplateCard = {
 const HELPER = /(?:^n8n-nodes-base\.(?:manualTrigger|stickyNote|noOp|set|if|merge|code|function|functionItem|splitOut|splitInBatches|limit|filter|switch|aggregate|wait|itemLists|dateTime|html|crypto|xml|markdown|compression|spreadsheetFile|convertToFile|extractFromFile|removeDuplicates|sort|summarize|executeWorkflow|executeWorkflowTrigger|webhook|respondToWebhook|scheduleTrigger|cron|httpRequest|rssFeedRead)$)|(?:\.(?:agent|lmChat\w*|outputParser\w*|memory\w*|embeddings\w*|document\w*|textSplitter\w*|vectorStore\w*)$)/;
 
 const corpus = corpusFile as unknown as TemplateCorpus;
+
+async function embedTexts(texts: string[]): Promise<number[][]> {
+  const { embedTexts: embed } = await import("@/lib/n8n-embed");
+  return embed(texts);
+}
 
 export function loadCorpus(): TemplateCorpus {
   return corpus.templates ? corpus : (JSON.parse(readFileSync(new URL("../data/n8n-templates.json", import.meta.url), "utf8")) as TemplateCorpus);
