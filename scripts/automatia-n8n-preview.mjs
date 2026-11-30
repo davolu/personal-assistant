@@ -25,6 +25,7 @@ for (const [name, prompt] of prompts) {
   const text = await page.locator("[data-automatia-thread]").innerText();
   console.log(name, text.replace(/\s+/g, " ").slice(0, 280));
   if (/workday/i.test(text)) throw new Error(`${name} invented Workday`);
+  await page.waitForTimeout(700);
   await page.screenshot({ path: `${out}/${name}.png` });
   if (name === "instagram") break;
   await page.goto(target, { waitUntil: "domcontentloaded", timeout: 60000 });
@@ -32,6 +33,7 @@ for (const [name, prompt] of prompts) {
 
 await page.getByRole("button", { name: "Use this" }).click();
 await page.locator("[data-template-ready]").waitFor({ timeout: 10000 });
+await page.waitForTimeout(700);
 await page.screenshot({ path: `${out}/ready.png` });
 const ready = await page.locator("[data-template-ready]").innerText();
 if (!/Download template/.test(ready) || !/Copy JSON/.test(ready)) throw new Error("delivery actions missing");

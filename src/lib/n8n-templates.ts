@@ -113,11 +113,13 @@ function bestType(vector: number[], catalog: NodeExample[], present: Set<string>
   return best;
 }
 
-function compose(workflow: WorkflowFile, clauseVectors: number[][], catalog: NodeExample[]): WorkflowFile {
+function compose(workflow: WorkflowFile, clauseVectors: number[][], catalog: NodeExample[], templateEmbedding: number[]): WorkflowFile {
   const next = cloneWorkflow(workflow);
   const present = () => new Set(next.nodes.map((node) => node.type));
   let x = 280 + next.nodes.length * 40;
   for (const clause of clauseVectors) {
+    // A clause the template already expresses stays as it is. A new app is added only for a part the template does not cover, such as a destination it never mentions.
+    if (cosine(clause, templateEmbedding) >= 0.34) continue;
     const have = present();
     const winner = bestType(clause, catalog, have);
     if (!winner || have.has(winner.node.type) || winner.score < 0.28) continue;
@@ -301,42 +303,51 @@ export function validateWorkflow(workflow: WorkflowFile): { ok: boolean; errors:
 }
 
 function firstSentence(text: string): string {
-  const clean = text.replace(/\s+/g, " ").trim();
+  const clean = text.replace(/\bn8n\b/gi, "").replace(/^quick overview\s+/i, "").replace(/\s+/g, " ").trim();
   const cut = clean.split(/(?<=[.!])\s/)[0] ?? clean;
   return (cut || "This workflow does what you described.").slice(0, 180);
 }
 
+const PLUMBING = /(?:^n8n-nodes-base\.(?:manualTrigger|stickyNote|noOp|set|if|merge|code|function|functionItem|splitOut|splitInBatches|limit|filter|switch|aggregate|wait|itemLists|dateTime|html|crypto|xml|markdown|compression|spreadsheetFile|convertToFile|extractFromFile|removeDuplicates|sort|summarize|executeWorkflow|executeWorkflowTrigger|webhook|respondToWebhook|scheduleTrigger|cron)$)|(?:\.(?:outputParser\w*|memory\w*|embeddings\w*|textSplitter\w*|vectorStore\w*|lmChat\w*)$)/;
+const GENERIC_NAME = /^(http request\d*|webhook\d*|ai agent\d*|openai chat model\d*|structured output parser\d*|sticky note.*|code\d*)$/i;
+
+function plainLabel(name: string): string {
+  const words = name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\s+tool$/i, "").replace(/\s+/g, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : "";
+}
+
 export function humanSteps(workflow: WorkflowFile): string[] {
-  const visible = workflow.nodes.filter((node) => !HELPER.test(node.type) && !node.type.includes("langchain"));
-  const steps = (visible.length > 0 ? visible : workflow.nodes.filter((node) => !node.type.endsWith("stickyNote"))).slice(0, 6);
-  return steps.map((node) => {
-      const name = /[_A-Z]{4,}|n8n-nodes/.test(node.name) ? node.type.split(".").pop() ?? node.name : node.name;
-      const words = name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
-      return words.charAt(0).toUpperCase() + words.slice(1);
-    });
+  const labels: string[] = [];
+  for (const node of workflow.nodes) {
+    if (PLUMBING.test(node.type) || GENERIC_NAME.test(node.name.trim())) continue;
+    const raw = /n8n-nodes|[_A-Z]{4,}/.test(node.name) ? node.type.split(".").pop() ?? node.name : node.name;
+    const label = plainLabel(raw);
+    if (label && !labels.includes(label)) labels.push(label);
+    if (labels.length === 6) break;
+  }
+  return labels;
 }
 
 export function appNames(workflow: WorkflowFile, catalog: NodeExample[]): string[] {
   const byType = new Map(catalog.map((node) => [node.type, node.displayName]));
   const names: string[] = [];
   for (const node of workflow.nodes) {
-    if (HELPER.test(node.type)) continue;
+    if (PLUMBING.test(node.type) || node.type.endsWith("httpRequest") || node.type.endsWith(".agent")) continue;
     const raw = byType.get(node.type) || node.type.split(".").pop() || "App";
-    const name = raw
-      .replace(/^lm Chat /i, "")
-      .replace(/\b[a-z]/g, (letter) => letter.toUpperCase())
+    const name = plainLabel(raw)
+      .replace(/\s+Trigger$/i, "")
+      .replace(/^Lm Chat /i, "")
       .replace("Open Ai", "OpenAI")
       .replace("You Tube", "YouTube");
-    if (!names.includes(name)) names.push(name);
+    if (name && !names.includes(name)) names.push(name);
   }
   return names.slice(0, 4);
 }
 
 function replyFor(steps: string[]): string {
-  if (steps.length === 0) return "I found a workflow you can import into n8n.";
-  const body = steps.length === 1 ? steps[0] : `${steps[0]}, then ${steps.slice(1, 3).join(", then ")}`;
-  const start = /^[A-Z][a-z]/.test(body) ? `${body.charAt(0).toLowerCase()}${body.slice(1)}` : body;
-  return `I found a workflow you can use. It will ${start}.`;
+  if (steps.length === 0) return "I found a workflow you can use.";
+  const spoken = steps.slice(0, 3).map((step) => (/[A-Z]/.test(step.slice(1)) ? step : `${step.charAt(0).toLowerCase()}${step.slice(1)}`));
+  return `I found a workflow you can use. It will ${spoken.join(", then ")}.`;
 }
 
 export async function matchRequest(request: string, source: TemplateCorpus = loadCorpus()): Promise<{ reply: string; cards: TemplateCard[] }> {
@@ -346,7 +357,7 @@ export async function matchRequest(request: string, source: TemplateCorpus = loa
   const ranked = rankTemplates(vectors[0] ?? [], vectors.slice(1), source.templates, source.nodeCatalog).slice(0, 3);
   const cards: TemplateCard[] = [];
   for (const item of ranked) {
-    const composed = compose(item.template.workflow, vectors.slice(1), source.nodeCatalog);
+    const composed = compose(item.template.workflow, vectors.slice(1), source.nodeCatalog, item.template.embedding);
     const workflow = await adapt(composed, text, source.nodeCatalog);
     const check = validateWorkflow(workflow);
     if (!check.ok) continue;
