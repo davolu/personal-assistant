@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chatFrames } from "./automatia";
+import { chatFrames, type ChatLogEntry } from "./automatia";
 import { acceptStep, applyPace, beginBridge, choiceNeedsFromPlan, clauseLine, friendlyReply, initialPace, nextTokenEnd, noteConnection, paceForLog, presentationAt, PRELUDE_MS, revealAt, settlePace, singularName, splitClauses, stepHeadline, tickBridge, tickPace, WORD_MS } from "./automatia-guide";
 import { planConnect } from "./connect-flow";
 
@@ -146,7 +146,7 @@ test("a signed-in saved chat still accepts Looks good when the reply id is not o
     { id: "s1", text: "1. Get your last 5 Instagram captions", apps: [{ slug: "instagram", name: "Instagram", connected: true }] },
     { id: "s2", text: "2. Summarise the captions", apps: [{ slug: "utility", name: "Summarise", builtIn: true }] },
   ];
-  const saved = [
+  const saved: ChatLogEntry[] = [
     { id: "user-1", type: "user", text: "Summarise my last 5 Instagram captions into a new Google Doc" },
     { id: "assistant-9", type: "assistant", text: reply },
     { id: "choice-s1", type: "choices", needs: [steps[0]!] },
