@@ -38,6 +38,9 @@ yarn-error.log*
 
 # typescript
 *.tsbuildinfo
+
+# MiniLM download cache
+.cache/
 next-env.d.ts
 TEST_ACCOUNT.md
 /data/uploads
