@@ -37,7 +37,7 @@ type Operation = {
 };
 
 const FLOOR = 0.31;
-const GAP = 0.11;
+const NAMED_GAP = 0.3;
 const FIELD_FLOOR = 0.25;
 
 const OPERATIONS: Operation[] = [
@@ -87,6 +87,27 @@ const OPERATIONS: Operation[] = [
           { name: "text", description: "the body of the email" },
           { name: "amount", description: "an amount of money written in the email" },
         ],
+      },
+    ],
+  },
+  {
+    id: "gmail.send",
+    app: "Gmail",
+    slug: "gmail",
+    group: "gmail.send",
+    description: "Write and send an email.",
+    speech: "Send the email",
+    recipes: [
+      {
+        type: "n8n-nodes-base.gmail",
+        typeVersion: 2.1,
+        credential: "gmailOAuth2",
+        parameters: { resource: "message", operation: "send", sendTo: "", subject: "", message: "", options: {} },
+        params: [
+          { path: "subject", description: "the subject line of the email to send", kind: "text" },
+          { path: "message", description: "the text of the email to send", kind: "fromPrevious" },
+        ],
+        outputs: [],
       },
     ],
   },
@@ -399,10 +420,10 @@ export async function buildWorkflow(request: string, edited?: string[]): Promise
     if (!best || best.score < FLOOR) return;
     const picked: { operation: Operation; score: number }[] = [];
     for (const row of ranked) {
-      if (row.score < FLOOR || row.score < best.score - GAP) break;
-      if (picked.some((item) => item.operation.group === row.operation.group || (item.operation.slug === row.operation.slug && (item.operation.id.endsWith(".arrive") || row.operation.id.endsWith(".arrive"))))) continue;
-      const sameApp = row.operation.slug === best.operation.slug && row.operation.slug !== "utility";
-      if (picked.length > 0 && !sameApp && !namedIn(clause, row.operation.app)) continue;
+      const named = namedIn(clause, row.operation.app);
+      if (row.score < FLOOR || row.score < best.score - NAMED_GAP) break;
+      if (picked.length > 0 && !named) continue;
+      if (picked.some((item) => item.operation.group === row.operation.group || item.operation.slug === row.operation.slug)) continue;
       picked.push(row);
       if (picked.length === 2) break;
     }
@@ -543,7 +564,7 @@ async function coverInputs(pieces: string[], pieceVectors: number[][], opVectors
         const wanted = needVectors[needIndex] ?? [];
         const covered = next.slice(0, index).some((prev) => prev.operation.recipes.some((prevRecipe) => prevRecipe.outputs.some((output) => {
           const outputIndex = produced.findIndex((item) => item.operation === prev.operation && item.output === output);
-          return cosine(wanted, producedVectors[outputIndex] ?? []) >= 0.45;
+          return cosine(wanted, producedVectors[outputIndex] ?? []) >= 0.4;
         })));
         if (covered) continue;
         const providesItself = step.operation.recipes.some((own) => own.outputs.some((output) => {
@@ -559,7 +580,7 @@ async function coverInputs(pieces: string[], pieceVectors: number[][], opVectors
           }
           return field;
         };
-        const later = next.findIndex((item, itemIndex) => itemIndex > index && match(item.operation) >= 0.45);
+        const later = next.findIndex((item, itemIndex) => itemIndex > index && match(item.operation) >= 0.4);
         if (later > index) {
           const [moved] = next.splice(later, 1);
           if (moved) next.splice(index, 0, moved);
