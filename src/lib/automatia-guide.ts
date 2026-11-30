@@ -27,7 +27,7 @@ export function looksTechnical(text: string): boolean {
   return TECHNICAL.test(text);
 }
 
-const NOUN_STOP = new Set(["save", "saved", "get", "got", "grab", "latest", "the", "and", "for", "with", "from", "into", "your", "that", "this", "new", "put", "add", "make", "check", "send", "post", "share", "write", "please", "just", "then", "will", "start"]);
+const NOUN_STOP = new Set(["save", "saved", "get", "got", "grab", "latest", "the", "and", "for", "with", "from", "into", "your", "that", "this", "new", "put", "add", "make", "check", "send", "post", "share", "write", "please", "just", "then", "will", "start", "whenever", "when", "every", "time", "arrives", "attached"]);
 
 export function requestNouns(request: string, appNames: string[] = []): string[] {
   const app = new Set(appNames.flatMap((name) => name.toLowerCase().split(/[^a-z0-9]+/)).filter((word) => word.length > 2));
@@ -52,9 +52,14 @@ export function friendlyReply(input: { request?: string; steps: GuideStep[]; cho
   const work = input.steps.filter((step) => step.kind !== "trigger" && !isContentStep(step));
   const opener = pick(OPENERS, seed);
   const request = input.request ?? "";
+  const clauses = splitClauses(request);
   const appNames = work.map((step) => step.app?.name?.trim() ?? "").filter(Boolean);
   const actions = work.map((step) => spokenAction(request, step.app?.name?.trim() ?? "", isReadStep(step), appNames));
   let body = actions.length === 0 ? "I'll take care of it." : actions.length === 1 ? `I'll start by ${actions[0]?.by}.` : `I'll start by ${actions[0]?.by}, then I'll ${actions.slice(1).map((item) => item.next).join(", then I'll ")}.`;
+  if (clauses.length > 1) {
+    const bits = clauses.map(clauseLine);
+    body = clauses[0]?.trigger ? `${bits[0]}. Then I'll ${bits.slice(1).join(", then ")}.` : `I'll ${bits.join(", then ")}.`;
+  }
   if (looksTechnical(body) || /\bI'll (making|grabbing|putting)\b/i.test(body)) {
     const plain = request.replace(TECHNICAL, " ").replace(/\s+/g, " ").trim();
     body = plain ? `I'll ${plain.charAt(0).toLowerCase()}${plain.slice(1)}.` : "I'll take care of that.";
@@ -73,12 +78,116 @@ export function friendlyReplyForPlan(plan: Plan, seed = 0): string {
   return friendlyReply({ request: plan.request, steps: plan.steps.map(asGuide) }, seed);
 }
 
+export type Clause = { text: string; trigger: boolean };
+
+/** Break a request on commas, semicolons, and joining words. Each piece keeps its own verb. */
+export function splitClauses(request: string): Clause[] {
+  return request
+    .split(/\s*(?:,|;)\s*|\s+\b(?:and|then)\b\s+/i)
+    .map((part) => part.replace(/^(?:and|then)\s+/i, "").trim())
+    .filter(Boolean)
+    .map((text) => ({ text, trigger: /^(?:whenever|when|every time)\b/i.test(text) }));
+}
+
+export function clauseLine(clause: Clause): string {
+  const cleaned = clause.text.replace(/\s+/g, " ").trim().replace(/[.]+$/, "");
+  if (clause.trigger) {
+    const rest = cleaned.replace(/^(?:whenever|when|every time)\s+/i, "");
+    const body = rest ? `${rest.charAt(0).toLowerCase()}${rest.slice(1)}` : "that happens";
+    return `This will run whenever ${body}`;
+  }
+  return cleaned ? `${cleaned.charAt(0).toLowerCase()}${cleaned.slice(1)}` : "do this";
+}
+
+function appInClause(clause: string, fallback?: string): string {
+  const after = clause.match(/\b(?:in|on|to)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)/);
+  if (after?.[1] && !/^(Friday|Monday|Tuesday|Wednesday|Thursday|Saturday|Sunday)$/.test(after[1])) return after[1];
+  return fallback?.trim() || "";
+}
+
 export function choiceNeedsFromPlan(plan: Plan, signedOut = false): ChoiceNeed[] {
-  return plan.steps.filter((step) => step.kind !== "trigger" && !isContentStep(step)).flatMap((step) => {
+  const clauses = splitClauses(plan.request ?? "");
+  const steps = plan.steps.filter((step) => !isContentStep(step));
+  const triggerStep = steps.find((step) => step.kind === "trigger");
+  const actions = steps.filter((step) => step.kind !== "trigger");
+  const trigger = clauses.find((clause) => clause.trigger);
+  const jobs = clauses.filter((clause) => !clause.trigger);
+  const cards: ChoiceNeed[] = [];
+  if (trigger) {
+    const name = appInClause(trigger.text, triggerStep?.app?.name);
+    cards.push(card(triggerStep?.id || "trigger", clauseLine(trigger), name, triggerStep?.app?.slug, signedOut));
+  }
+  jobs.forEach((clause, index) => {
+    const step = actions[index];
+    const name = appInClause(clause.text, step?.app?.name);
+    cards.push(card(step?.id || `step-${index + 1}`, clauseLine(clause), name, step?.app?.slug, signedOut));
+  });
+  if (cards.length > 0) return cards.filter((item) => item.apps.length > 0 || item.text);
+  return steps.flatMap((step) => {
     const name = step.app?.name?.trim();
     if (!name) return [];
-    return [{ id: step.id, text: capabilityLine(step, plan.request ?? ""), apps: [{ slug: step.app?.slug || name, name, connected: false, signedOut }] }];
+    return [card(step.id, capabilityLine(step, plan.request ?? ""), name, step.app?.slug, signedOut)];
   });
+}
+
+function card(id: string, text: string, name: string, slug: string | undefined, signedOut: boolean): ChoiceNeed {
+  if (!name) return { id, text, apps: [] };
+  return { id, text, apps: [{ slug: slug || name.toLowerCase().replace(/[^a-z0-9]+/g, ""), name, connected: false, signedOut }] };
+}
+
+export type PaceState = {
+  reply: string;
+  shown: number;
+  steps: ChoiceNeed[];
+  visible: number;
+  summary: boolean;
+};
+
+export function initialPace(reply: string, steps: ChoiceNeed[]): PaceState {
+  return { reply, shown: 0, steps, visible: 0, summary: false };
+}
+
+/** Reveal the reply in chunks, then one step. Run waits until summary. */
+export function tickPace(state: PaceState, chunk = 48): PaceState {
+  if (state.shown < state.reply.length) {
+    const shown = Math.min(state.reply.length, state.shown + chunk);
+    const finished = shown >= state.reply.length;
+    return { ...state, shown, visible: finished && state.steps.length > 0 ? Math.max(state.visible, 1) : state.visible };
+  }
+  return state;
+}
+
+export function settlePace(state: PaceState, id: string): PaceState {
+  const index = state.steps.findIndex((step) => step.id === id);
+  if (index < 0 || index !== state.visible - 1) return state;
+  const steps = state.steps.map((step) => (step.id === id ? { ...step, picked: step.picked || step.apps[0]?.slug || "chosen" } : step));
+  const last = index >= steps.length - 1;
+  return { ...state, steps, visible: last ? steps.length : state.visible + 1, summary: last };
+}
+
+export function applyPace(entries: { id: string; type: string; text?: string; needs?: ChoiceNeed[] }[], state: PaceState): typeof entries {
+  const text = state.reply.slice(0, state.shown);
+  let next = entries.map((entry) => (entry.type === "assistant" && entry.id === "opening" ? { ...entry, text } : entry));
+  for (let index = 0; index < state.visible; index += 1) {
+    const step = state.steps[index];
+    if (!step) continue;
+    const choiceId = `choice-${step.id}`;
+    if (!next.some((entry) => entry.id === choiceId)) {
+      if (index > 0) {
+        const previous = state.steps[index - 1];
+        const bridgeId = `bridge-${step.id}`;
+        if (!next.some((entry) => entry.id === bridgeId)) {
+          const ready = previous?.apps[0]?.name || "That";
+          next = [...next, { id: bridgeId, type: "assistant", text: `${ready} is ready. Next up, ${step.text}.` }];
+        }
+      }
+      next = [...next, { id: choiceId, type: "choices", needs: [step] }];
+    } else {
+      next = next.map((entry) => (entry.id === choiceId ? { ...entry, needs: [step] } : entry));
+    }
+  }
+  if (state.summary && !next.some((entry) => entry.id === "summary")) next = [...next, { id: "summary", type: "assistant", text: "Sound good?" }];
+  return next;
 }
 
 export function planNeeds(plan: Plan): { id: string; text: string }[] {

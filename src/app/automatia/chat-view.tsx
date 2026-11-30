@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { SUPPORTED_TOOLKITS, toolkitComposioSlug, toolkitLogo } from "@/lib/toolkits";
 import { emptyPickerLine, failureNext } from "@/lib/automatia-guide";
+import { planConnect } from "@/lib/connect-flow";
 import { approvalRowsFromPlan, askForField, confirmLine, contentChip, idFromLink, isEnumField, isIdField, isSelfField, namedLogin } from "@/lib/automatia-live";
 import {
   actionCard,
@@ -197,6 +198,11 @@ export function ChatView({
                     Details
                   </button>
                 )}
+                {context?.showRun && index === frames.reduce((found, item, itemIndex) => (item.type === "assistant" ? itemIndex : found), -1) && plan && (
+                  <button type="button" className="btn-ink self-start disabled:opacity-60" disabled={loading} onClick={() => onRun(approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id))}>
+                    Run
+                  </button>
+                )}
                 {plan && isOffer(plan) && !blocksSteps(plan) && index === frames.findIndex((item) => item.type === "assistant") && (
                   <div className="flex flex-wrap gap-2">
                     <button type="button" className="btn-ink disabled:opacity-60" disabled={loading || offerBusy} onClick={onAcceptOffer}>
@@ -214,7 +220,6 @@ export function ChatView({
             return (
               <div key={frame.key} data-choice-cards className="flex flex-col gap-2">
                 <ChoiceCards needs={frame.needs} disabled={loading} onPick={(id, slug, name) => onPickNeed?.(id, slug, name)} onConnect={onConnect} />
-                {plan && <button type="button" className="btn-ink self-start disabled:opacity-60" disabled={loading} onClick={() => onRun(approvalRowsFromPlan(plan).filter((row) => row.changes).map((row) => row.id))}>Run</button>}
               </div>
             );
           }
@@ -909,7 +914,15 @@ function ChoiceCards({ needs, disabled, onPick, onConnect }: { needs: NonNullabl
             {need.apps.map((app) => {
               const chosen = need.picked === app.slug;
               return (
-                <button key={app.slug} type="button" aria-pressed={chosen} data-choice={app.slug} className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${chosen ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled || Boolean(need.picked && !chosen)} onClick={() => (app.connected ? onPick(need.id, app.slug, app.name) : onConnect({ slug: app.slug, name: app.name, logo: null }))}>
+                <button key={app.slug} type="button" aria-pressed={chosen} data-choice={app.slug} className={`min-h-11 rounded-2xl px-3 text-sm font-semibold ${chosen ? "bg-ink text-ground" : "bg-yellow text-ink"} disabled:opacity-60`} disabled={disabled || Boolean(need.picked && !chosen)} onClick={() => {
+                  if (app.signedOut && !app.connected) {
+                    const next = planConnect({ signedOut: true, status: 401, slug: app.slug }).signIn;
+                    if (next) window.location.assign(next);
+                    return;
+                  }
+                  if (app.connected) onPick(need.id, app.slug, app.name);
+                  else onConnect({ slug: app.slug, name: app.name, logo: null });
+                }}>
                   {app.name}
                   {chosen || app.connected ? " ✓" : app.signedOut ? " · Sign in" : " · Connect"}
                 </button>

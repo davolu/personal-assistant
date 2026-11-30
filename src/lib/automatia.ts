@@ -415,6 +415,7 @@ export type ChatContext = {
   fix?: FieldAsk | null;
   needs?: ChoiceNeed[];
   runBlock?: string;
+  showRun?: boolean;
 };
 
 export type ChoiceNeed = { id: string; text: string; apps: { slug: string; name: string; connected?: boolean; signedOut?: boolean }[]; picked?: string };
