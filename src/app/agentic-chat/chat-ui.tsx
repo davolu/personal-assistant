@@ -377,11 +377,13 @@ export function SidePanels({
   computer,
   open,
   onToggle,
+  desktopHint,
 }: {
   todos: TodoItem[];
   computer: Computer;
   open: boolean;
   onToggle: () => void;
+  desktopHint?: string;
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-3">
@@ -404,7 +406,7 @@ export function SidePanels({
             {open ? "Hide" : "Open"}
           </button>
         </div>
-        {!computer?.streamUrl && <p className="mt-2 text-sm leading-relaxed text-muted">A desktop starts when the agent needs a site or app with no API.</p>}
+        {!computer?.streamUrl && <p className="mt-2 text-sm leading-relaxed text-muted">{desktopHint || "A desktop starts when the agent needs a site or app with no API."}</p>}
         {computer?.streamUrl && open && (
           <iframe key={computer.sandboxId} title="Your cloud desktop" src={computer.streamUrl} data-computer-frame data-sandbox={computer.sandboxId} className={`${REPLAY_MASK_CLASS} mt-2 aspect-video h-auto max-h-[min(24rem,46dvh)] w-full max-w-full rounded-xl border border-line bg-ink`} allow="clipboard-read; clipboard-write" />
         )}
@@ -421,6 +423,7 @@ export function Composer({
   onDraft,
   onSubmit,
   onStop,
+  note,
 }: {
   draft: string;
   ask: boolean;
@@ -428,6 +431,7 @@ export function Composer({
   onDraft: (value: string) => void;
   onSubmit: (text: string) => void;
   onStop?: () => void;
+  note?: string;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const placeholder = ask ? "Answer the question" : "Message your Autonomous Agent";
@@ -451,6 +455,7 @@ export function Composer({
         if (!busy) onSubmit(draft);
       }}
     >
+      {note ? <p data-model-note className="mb-2 px-2 text-xs leading-relaxed text-muted">{note}</p> : null}
       <div className="composer-shell flex min-w-0 items-end gap-1.5 rounded-[1.75rem] border border-line bg-panel py-1.5 pl-4 pr-1.5 shadow-[var(--shadow-card)] focus-within:border-ink/30 focus-within:shadow-[0_18px_40px_-22px_rgba(26,25,22,0.45)] sm:gap-2 sm:pl-5">
         <textarea
           ref={field}
@@ -580,6 +585,7 @@ function providerName(provider: string): string {
     deepseek: "DeepSeek",
     groq: "Groq",
     openrouter: "OpenRouter",
+    modcluster: "ModCluster",
   };
   return names[provider] ?? provider;
 }

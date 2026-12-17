@@ -6,7 +6,9 @@ import { isBillableSlug } from "@/lib/model-prices";
  * Slugs come from the installed AI SDK provider types and the provider docs.
  * AGENTIC_DEFAULT_MODEL or ANTHROPIC_MODEL chooses the default when that slug is billable and the plan allows it.
  * Otherwise Sonnet 5.5 is the default when it is available, billable, and allowed.
- * If it is not, a cheap billable model the plan allows is the default. Unpriced slugs stay in the list and cannot be selected.
+ * If it is not, a cheap billable model the plan allows is the default.
+ * A free model is the last resort when no billable model can be selected. It is not billed.
+ * Unpriced slugs that are not free stay in the list and cannot be selected.
  */
 
 export type ModelCapabilities = {
@@ -17,7 +19,7 @@ export type ModelCapabilities = {
   vision: boolean;
 };
 
-export type ModelProvider = "anthropic" | "openai" | "google" | "xai" | "mistral" | "deepseek" | "groq" | "openrouter";
+export type ModelProvider = "anthropic" | "openai" | "google" | "xai" | "mistral" | "deepseek" | "groq" | "openrouter" | "modcluster";
 
 export type RegistryModel = {
   id: string;
@@ -27,6 +29,8 @@ export type RegistryModel = {
   env: string;
   hint: string;
   tier: ModelTier;
+  /** True when token use is not billed and the plan gate does not apply. */
+  free?: boolean;
   capabilities: ModelCapabilities;
 };
 
@@ -38,8 +42,10 @@ export type PublicModel = {
   env: string;
   hint: string;
   tier: ModelTier;
-  /** False when this slug has no verified provider price. Those models cannot be selected. */
+  /** False when this slug has no verified provider price. Unpriced models cannot be selected unless `free` is set. */
   billable: boolean;
+  /** Token use is not deducted, and an empty credit balance does not block the call. */
+  free: boolean;
   available: boolean;
   /** True when the key is set but the plan or the price table blocks the model. The picker greys these out. */
   locked: boolean;
@@ -47,6 +53,7 @@ export type PublicModel = {
 };
 
 export const CLAUDE_MODEL_ID = "claude-sonnet-5-5";
+export const MODCLUSTER_MODEL_ID = "modcluster-rwkv-base";
 
 const PROVIDER_ENV: Record<ModelProvider, string> = {
   anthropic: "ANTHROPIC_API_KEY",
@@ -57,6 +64,7 @@ const PROVIDER_ENV: Record<ModelProvider, string> = {
   deepseek: "DEEPSEEK_API_KEY",
   groq: "GROQ_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
+  modcluster: "MODCLUSTER_API_KEY",
 };
 
 type Caps = Partial<ModelCapabilities>;
@@ -84,8 +92,19 @@ function entry(id: string, provider: ModelProvider, label: string, model: string
 const claude = (id: string, label: string, model: string, hint: string, tier: ModelTier = "premium", caps: Caps = {}): RegistryModel =>
   entry(id, "anthropic", label, model, hint, { thinking: true, vision: true, computer: true, ...caps }, tier);
 
-/** Built-in rows. Slugs are the undated aliases from @ai-sdk/* and the provider API docs. */
+/** Built-in rows. Slugs are the undated aliases from @ai-sdk/* and the provider API docs. ModCluster is first so its section leads the picker. */
 export const MODEL_REGISTRY: readonly RegistryModel[] = [
+  {
+    id: MODCLUSTER_MODEL_ID,
+    provider: "modcluster",
+    label: "ModCluster RWKV Base (Free AI)",
+    model: "content/chat",
+    env: PROVIDER_ENV.modcluster,
+    hint: "Free · fast · tool calling",
+    tier: "cheap",
+    free: true,
+    capabilities: { tools: true, thinking: false, computer: false, promptCache: false, vision: false },
+  },
   claude("claude-opus-5-5", "Opus 5.5", "claude-opus-5-5", "Deep · higher cost · reasoning · vision · computer"),
   claude("claude-opus-4-8", "Opus 4.8", "claude-opus-4-8", "Deep · higher cost · reasoning · vision · computer"),
   claude(CLAUDE_MODEL_ID, "Sonnet 5.5", "claude-sonnet-5-5", "Balanced · reasoning · vision · computer"),
@@ -142,8 +161,9 @@ const CHEAP_PREFERENCE = ["claude-haiku-5-5", "gpt-5-nano", "gpt-5.4-nano", "gpt
 export function listModels(env: Record<string, string | undefined> = process.env, plan?: string): PublicModel[] {
   return registryModels(env).map((model) => {
     const available = hasKey(env, model.env);
+    const free = model.free === true;
     const billable = isBillableSlug(model.model) || isBillableSlug(model.id);
-    const allowed = plan ? modelAllowed({ billable, tier: model.tier, plan: planKeyOf(plan), id: model.id }).ok : billable;
+    const allowed = plan ? modelAllowed({ billable, free, tier: model.tier, plan: planKeyOf(plan), id: model.id }).ok : billable || free;
     return {
       id: model.id,
       provider: model.provider,
@@ -153,6 +173,7 @@ export function listModels(env: Record<string, string | undefined> = process.env
       hint: model.hint,
       tier: model.tier,
       billable,
+      free,
       available,
       locked: available && !allowed,
       capabilities: model.capabilities,
@@ -162,7 +183,7 @@ export function listModels(env: Record<string, string | undefined> = process.env
 
 export function defaultModelId(env: Record<string, string | undefined> = process.env, plan?: string): string | null {
   const models = listModels(env, plan);
-  const selectable = (model: PublicModel) => model.available && model.billable && !model.locked;
+  const selectable = (model: PublicModel) => model.available && !model.locked && (model.billable || model.free);
   for (const name of ["AGENTIC_DEFAULT_MODEL", "ANTHROPIC_MODEL"]) {
     const value = env[name]?.trim();
     if (!value) continue;
@@ -171,12 +192,12 @@ export function defaultModelId(env: Record<string, string | undefined> = process
   }
   const sonnet = models.find((model) => model.id === CLAUDE_MODEL_ID && selectable(model));
   if (sonnet) return sonnet.id;
-  const cheap = models.filter((model) => selectable(model) && model.tier === "cheap");
+  const cheap = models.filter((model) => selectable(model) && model.tier === "cheap" && !model.free);
   for (const id of CHEAP_PREFERENCE) {
     const match = cheap.find((model) => model.id === id);
     if (match) return match.id;
   }
-  return cheap[0]?.id ?? null;
+  return cheap[0]?.id ?? models.find((model) => selectable(model) && model.free)?.id ?? null;
 }
 
 export function resolveModel(
@@ -193,6 +214,12 @@ export function resolveModel(
   if (!model) return { ok: false, error: "That model is not in the registry." };
   if (!model.available) return { ok: false, error: `Set ${model.env} to use ${model.label}.` };
   return { ok: true, model };
+}
+
+export function isFreeModel(id: string | null | undefined, env: Record<string, string | undefined> = process.env): boolean {
+  const key = id?.trim() ?? "";
+  if (!key) return false;
+  return registryModels(env).some((model) => model.free === true && (model.id === key || model.model === key));
 }
 
 export function allowsComputer(modelId: string | null | undefined, env: Record<string, string | undefined> = process.env): boolean {

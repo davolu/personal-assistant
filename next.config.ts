@@ -62,6 +62,7 @@ const nextConfig: NextConfig = {
     "@langchain/core",
     "pg",
     "@huggingface/transformers",
+    "modcluster",
     "onnxruntime-node",
     "onnxruntime-web",
   ],

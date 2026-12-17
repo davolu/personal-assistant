@@ -1,5 +1,6 @@
 import { readBudgets } from "./budgets";
 import type { RunGuard } from "./graph";
+import { isFreeModel } from "./models";
 import {
   creditsExhaustedMessage,
   desktopLockedMessage,
@@ -16,8 +17,8 @@ export type RunMeter = RunGuard & {
   chargeClient(model: string, inputTokens: number, outputTokens: number): Promise<void>;
 };
 
-export async function openMeteredRun(userId: string, runId: string, kind: string, rate = true) {
-  const admission = await admitRun({ userId, runId, kind, rate });
+export async function openMeteredRun(userId: string, runId: string, kind: string, rate = true, waiveBalance = false) {
+  const admission = await admitRun({ userId, runId, kind, rate, waiveBalance });
   if (!admission.ok) return admission;
   return { ok: true as const, plan: admission.plan, meter: createRunGuard(userId, runId), release: () => releaseRun(runId) };
 }
@@ -35,13 +36,15 @@ export function createRunGuard(userId: string, runId: string): RunMeter {
   }
 
   return {
-    async beforeModel() {
+    async beforeModel(modelId) {
       if (spent >= budget) return runBudgetMessage();
+      if (isFreeModel(modelId)) return null;
       const balance = await readBalance(userId);
       if (balance <= 0) return creditsExhaustedMessage();
       return null;
     },
     async afterModel(modelId, usage) {
+      if (isFreeModel(modelId)) return spent >= budget ? runBudgetMessage() : null;
       if (!usage) return spent >= budget ? runBudgetMessage() : null;
       const result = await chargeUsage({ userId, runId, model: modelId, usage });
       spent += result.costUsd;

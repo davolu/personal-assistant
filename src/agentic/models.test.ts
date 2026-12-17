@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { TOOL_SCHEMAS } from "./tools";
 import { PLANS } from "@/lib/site";
 import { chooseModel, modelFor } from "./model-choice";
-import { CLAUDE_MODEL_ID, defaultModelId, listModels, providerOptionsFor, resolveModel, selectTools } from "./models";
+import { CLAUDE_MODEL_ID, MODCLUSTER_MODEL_ID, defaultModelId, listModels, providerOptionsFor, resolveModel, selectTools } from "./models";
 
 test("availability follows the provider key and never returns the key", () => {
   const secret = "sk-live-do-not-leak";
@@ -109,6 +109,40 @@ test("desktop use is offered to Opus, Sonnet, Haiku, and OpenAI computer use", (
     assert.equal(options.cacheControl?.type, "ephemeral");
     assert.match(claude.model.hint, /computer/);
   }
+});
+
+test("ModCluster RWKV is free, selectable, and does not replace Sonnet as the default", async () => {
+  const env = { ANTHROPIC_API_KEY: "present", OPENAI_API_KEY: "present", MODCLUSTER_API_KEY: "present" };
+  const models = listModels(env, "free");
+  const rwkv = models.find((model) => model.id === MODCLUSTER_MODEL_ID);
+  assert.equal(models[0]?.id, MODCLUSTER_MODEL_ID);
+  assert.equal(models[0]?.provider, "modcluster");
+  assert.equal(rwkv?.label, "ModCluster RWKV Base (Free AI)");
+  assert.equal(rwkv?.hint, "Free · fast · tool calling");
+  assert.equal(rwkv?.model, "content/chat");
+  assert.equal(rwkv?.env, "MODCLUSTER_API_KEY");
+  assert.equal(rwkv?.available, true);
+  assert.equal(rwkv?.billable, false);
+  assert.equal(rwkv?.free, true);
+  assert.equal(rwkv?.locked, false);
+  assert.equal(rwkv?.tier, "cheap");
+  assert.equal(rwkv?.capabilities.tools, true);
+  assert.equal(rwkv?.capabilities.vision, false);
+  assert.equal(rwkv?.capabilities.computer, false);
+  assert.equal(rwkv?.capabilities.thinking, false);
+  assert.equal(defaultModelId(env), CLAUDE_MODEL_ID);
+  assert.equal(defaultModelId(env, "free"), CLAUDE_MODEL_ID);
+  assert.equal(defaultModelId({ MODCLUSTER_API_KEY: "present" }), MODCLUSTER_MODEL_ID);
+  assert.equal(defaultModelId({ MODCLUSTER_API_KEY: "present" }, "free"), MODCLUSTER_MODEL_ID);
+  assert.equal(selectTools(MODCLUSTER_MODEL_ID, TOOL_SCHEMAS, env).some((tool) => tool.name === "use_computer"), false);
+  assert.equal(selectTools(MODCLUSTER_MODEL_ID, TOOL_SCHEMAS, env).some((tool) => tool.name === "web_search"), true);
+  const missing = listModels({}).find((model) => model.id === MODCLUSTER_MODEL_ID);
+  assert.equal(missing?.available, false);
+  assert.equal(missing?.locked, false);
+  const chosen = await chooseModel("modcluster-user", null, MODCLUSTER_MODEL_ID, env, "free");
+  assert.equal(chosen.ok, true);
+  if (chosen.ok) assert.equal(chosen.id, MODCLUSTER_MODEL_ID);
+  assert.equal(providerOptionsFor(rwkv ?? models[0]), undefined);
 });
 
 test("AGENTIC_MODELS adds a custom id and still rejects anything else", () => {

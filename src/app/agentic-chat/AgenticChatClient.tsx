@@ -754,7 +754,11 @@ export function AgenticChatView({
   const quiet = messages.length === 0 && !showOptimistic && !ask && !approval && connects.length === 0;
   const desktop = computer?.streamUrl ? computer : null;
   const planActive = todos.length > 0 || Boolean(desktop);
-  const modelLabel = models.find((model) => model.id === modelId)?.label ?? "Model";
+  const selectedModel = models.find((model) => model.id === modelId);
+  const modelLabel = selectedModel?.label ?? "Model";
+  const freeModelNote = selectedModel?.provider === "modcluster"
+    ? "Free model. It chats and can call tools. It does not see images or use the cloud desktop."
+    : undefined;
   const agentActions = {
     threads,
     activeId,
@@ -908,10 +912,10 @@ export function AgenticChatView({
             </span>
           </summary>
           <div data-plan-scroll className="max-h-[min(40dvh,18rem)] overflow-y-auto overscroll-contain">
-            <SidePanels todos={todos} computer={desktop} open={computerOpen} onToggle={onToggleComputer} />
+            <SidePanels todos={todos} computer={desktop} open={computerOpen} onToggle={onToggleComputer} desktopHint={freeModelNote} />
           </div>
         </details>
-        <Composer draft={draft} ask={questionOpen} busy={busy} onDraft={onDraft} onSubmit={onSubmit} onStop={onStop} />
+        <Composer draft={draft} ask={questionOpen} busy={busy} onDraft={onDraft} onSubmit={onSubmit} onStop={onStop} note={freeModelNote} />
         <MobileAgentsDrawer open={agentsOpen} onClose={() => setAgentsOpen(false)} onNewChat={onNewChat} {...agentActions} />
         <MobileChatMenu
           open={menuOpen}
@@ -958,7 +962,7 @@ export function AgenticChatView({
           }}
         />
         <PlanSheet open={planOpen} onClose={() => setPlanOpen(false)}>
-          <SidePanels todos={todos} computer={desktop} open={computerOpen} onToggle={onToggleComputer} />
+          <SidePanels todos={todos} computer={desktop} open={computerOpen} onToggle={onToggleComputer} desktopHint={freeModelNote} />
         </PlanSheet>
         {onModel && <ModelPicker models={models} value={modelId} onChange={onModel} open={modelOpen} onOpenChange={setModelOpen} hideTrigger />}
       </section>
@@ -979,7 +983,7 @@ export function AgenticChatView({
               {toggleButton}
             </div>
             <div aria-hidden={collapsed} inert={collapsed || undefined} className={collapsed ? "hidden" : "min-h-0 flex-1 overflow-y-auto"}>
-              <SidePanels todos={todos} computer={desktop} open={computerOpen} onToggle={onToggleComputer} />
+              <SidePanels todos={todos} computer={desktop} open={computerOpen} onToggle={onToggleComputer} desktopHint={freeModelNote} />
             </div>
           </div>
         )}

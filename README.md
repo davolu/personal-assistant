@@ -61,6 +61,8 @@ The dashboard no longer reads `scopes`, so it can render before that column exis
 | `COMPOSIO_WEBHOOK_SECRET` | for events | Point Composio at `https://<host>/api/webhooks/composio` |
 | `BILLING_CRON_SECRET` or `CRON_SECRET` | for routines | `GET /api/assistant/cron` with `Authorization: Bearer <secret>` |
 | `OPENAI_API_KEY` | no | Fallback chat model and embeddings. Without it, retrieval is keyword-only |
+| `MODCLUSTER_API_KEY` | no | Free ModCluster RWKV chat model on the picker. Hosted at modcluster.com. Token use is not billed. Get a key at https://modcluster.com/dashboard |
+| `MODCLUSTER_BASE_URL` | no | Optional origin for that hosted API. Defaults to https://modcluster.com |
 | `TOKEN_VAULT_KEY` | no | 32-byte base64 key. Only for direct MCP user tokens |
 | `MCP_SERVERS` | no | JSON list of remote MCP servers. Official servers are not bundled |
 | `BETTER_AUTH_URL` | yes, in production | Must be `https://agentdocker.io` on Vercel, not the `*.vercel.app` deployment URL |

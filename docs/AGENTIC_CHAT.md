@@ -21,7 +21,7 @@ The model you pick in the chat chooses each step: answer, search tools, connect 
 cp .env.example .env
 # Set at least one chat provider key. Claude is the default when ANTHROPIC_API_KEY is set.
 # ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, XAI_API_KEY,
-# MISTRAL_API_KEY, DEEPSEEK_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY.
+# MISTRAL_API_KEY, DEEPSEEK_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, MODCLUSTER_API_KEY.
 # COMPOSIO_API_KEY for apps. E2B_API_KEY for the desktop. TYPESAFE_API_KEY for Jev.
 
 docker compose up -d
@@ -38,6 +38,7 @@ The picker groups models by provider. Each row has a short label and a hint for 
 
 | Provider | Env var | Models in the registry |
 |---|---|---|
+| ModCluster | `MODCLUSTER_API_KEY` | ModCluster RWKV Base (Free AI). Hosted `content/chat`. Chats and calls tools. No vision, no desktop, no token charge. |
 | Anthropic | `ANTHROPIC_API_KEY` | Opus 5.5 and 4.8, Sonnet 5.5, 4.6, and 4.5, Haiku 5.5 and 4.5. All of these can drive the desktop. |
 | OpenAI | `OPENAI_API_KEY` | GPT-5.6, GPT-5.4, mini, nano, o3, o4-mini. Desktop is `computer-use-preview` only. |
 | Google | `GOOGLE_GENERATIVE_AI_API_KEY` | Gemini 3.1 Pro, 3.5 Flash, 3.5 Flash-Lite, and the 2.5 Pro, Flash, and Flash-Lite slugs. |
@@ -46,6 +47,8 @@ The picker groups models by provider. Each row has a short label and a hint for 
 | DeepSeek | `DEEPSEEK_API_KEY` | `deepseek-v4-pro` and `deepseek-flash`. The old chat and reasoner names are retired. |
 | Groq | `GROQ_API_KEY` | Llama 4 Maverick, Llama 3.3 70B, Qwen 3.6 27B. |
 | OpenRouter | `OPENROUTER_API_KEY` | Claude Sonnet 4.6, GPT-5.4, Gemini 2.5 Pro, DeepSeek V4 Pro. |
+
+ModCluster is a 191M RWKV served by ModCluster's hosted CPU API (`POST /api/v1/run`, model `content/chat`). Its tool calls use `<tool_call>{"name","arguments"}</tool_call>` and are run by the existing tool loop. It does not see images or drive the desktop. It is free: token use is not priced and an empty credit balance does not block it. Paid tools it calls, such as web search, are still billed. Set `MODCLUSTER_API_KEY` on Vercel (a free key from https://modcluster.com/dashboard). `MODCLUSTER_BASE_URL` overrides the origin and defaults to https://modcluster.com.
 
 Sonnet 5.5 is the default when `ANTHROPIC_API_KEY` is set. `ANTHROPIC_MODEL` (or `ANTHROPIC_MODEL_STRONG`, `OPENAI_MODEL`, and the matching var for the other providers) can name a registry id or slug to change that default. It does not remove the other rows. Extra models go in `AGENTIC_MODELS`, a JSON array of `{ id, provider, label, model }`. Thinking and prompt caching stay on for Claude. The desktop helper still drives E2B through Claude's computer-use API.
 
