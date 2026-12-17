@@ -3,85 +3,134 @@ import type { ClaudeTurn } from "./claude";
 import type { AgenticMessage, ContentBlock, ImageBlock, TextBlock, ToolResult } from "./types";
 
 /**
- * ModCluster content/chat (davolu/modcluster-content-chat).
- * Prompt and tool format from the model card's chat_format.py:
- * turns are "System|User|Assistant|Tool: …", generation stops at a blank line,
- * and a tool call is only `<tool_call>{"name","arguments"}</tool_call>`.
- * The hosted API (the same call as `new ModCluster().run("content/chat", …, { mode: "hosted" })`)
- * accepts `{ messages, tools }` and returns `{ reply, tool_call }`.
+ * ModCluster content/chat (davolu/modcluster-content-chat), used only for that picker row.
+ *
+ * The model card's chat_format.py is the trained prompt: a short system turn, then
+ * `User` / `Assistant` / `Tool` lines, stopping at a blank line. Tools are a short
+ * JSON-schema list. A call is only `<tool_call>{"name","arguments"}</tool_call>`.
+ * The hosted API (`POST /api/v1/run`, model `content/chat`) takes
+ * `{ messages, tools?, max_tokens <= 300, temperature }` and returns
+ * `{ reply }` or `{ tool_call: { name, arguments }, raw }`.
+ *
+ * AgentDocker's long system prompt and full tool list are out of that distribution.
+ * This file never sends them. Other models do not import it.
  */
 
 export const MODCLUSTER_HOSTED_MODEL = "content/chat";
 export const MODCLUSTER_API_ENV = "MODCLUSTER_API_KEY";
+export const MODCLUSTER_TOOL_FAILURE = "I couldn't run that tool with the free model, try a larger model.";
+
 const DEFAULT_BASE_URL = "https://modcluster.com";
 const HOSTED_TIMEOUT_MS = 50_000;
-const TEXT_LIMIT = 1_000;
-const TOOL_RESULT_LIMIT = 800;
-const MESSAGE_LIMIT = 8;
-const DESCRIPTION_LIMIT = 160;
+const TEXT_LIMIT = 600;
+const TOOL_RESULT_LIMIT = 700;
+const MESSAGE_LIMIT = 6;
+const MAX_OFFERS = 3;
+const MAX_TOKENS = 160;
+
+const SYS_PLAIN = "You are a helpful assistant.";
+const TOOL_CALL_INSTRUCTION =
+  ' To use a tool, reply with only <tool_call>{"name":"<tool name>","arguments":{...}}</tool_call>. After the tool result arrives, answer in plain language. If no tool is needed, just answer.';
 
 const IMAGE_OMITTED = "A screenshot was captured. Image input is unavailable, so the picture was not included.";
-const TOOL_CALL_PATTERN = /<tool_call>([\s\S]*?)<\/tool_call>/g;
+const EMPTY_REPLY = "The model returned an empty reply. Send the message again.";
+const TOOL_CALL_PATTERN = /<tool_call>([\s\S]*?)<\/tool_call>/;
 
 export type ModclusterTool = {
   name: string;
   description: string;
-  parameters: Record<string, unknown>;
+  parameters: {
+    type: "object";
+    properties: Record<string, { type: "string"; enum?: string[] }>;
+    required: string[];
+  };
 };
 
 export type ModclusterMessage = {
   role: "system" | "user" | "assistant" | "tool";
-  content?: string;
-  tool_call?: { name: string; arguments: Record<string, unknown> };
+  content: string;
 };
 
 type SchemaTool = { name: string; description?: string; input_schema?: unknown };
 
 export type ModclusterRequest = {
   messages: ModclusterMessage[];
-  tools: ModclusterTool[];
+  tools?: ModclusterTool[];
+  max_tokens: number;
+  temperature: number;
 };
 
+type Offer = {
+  tool: ModclusterTool;
+  score: number;
+  mustCall: boolean;
+  realName: string;
+  toInput: (args: Record<string, string>) => Record<string, unknown>;
+};
+
+export type ModclusterPlan = {
+  request: ModclusterRequest;
+  offers: Offer[];
+  requireCall: boolean;
+  conversation: ModclusterMessage[];
+};
+
+type ParsedCall = { name: string; arguments: Record<string, unknown> };
+
+export function planModclusterTurn(input: {
+  system: string;
+  messages: AgenticMessage[];
+  tools: readonly SchemaTool[];
+}): ModclusterPlan {
+  void input.system;
+  const available = new Set(input.tools.map((tool) => tool.name).filter((name) => name !== "use_computer"));
+  const question = latestUserText(input.messages);
+  const followUp = followUpOffers(input.messages, available);
+  const offers = followUp.length ? followUp : lastTurnIsToolResult(input.messages) ? [] : selectOffers(question, available);
+  const conversation = windowMessages(keepLatestTool(toModclusterMessages(input.messages)));
+  return {
+    request: wireRequest(conversation, offers, 0),
+    offers,
+    requireCall: offers.some((offer) => offer.mustCall),
+    conversation,
+  };
+}
+
+/** Wire body for one turn. The AgentDocker system prompt is not copied in. */
 export function buildModclusterRequest(input: {
   system: string;
   messages: AgenticMessage[];
   tools: readonly SchemaTool[];
 }): ModclusterRequest {
-  const catalog = input.tools.filter((tool) => tool.name !== "use_computer").map(toModclusterTool);
-  const tools = focusTools(latestUserText(input.messages), catalog);
-  const messages = windowMessages(keepLatestTool(toModclusterMessages(input.messages)));
-  const system = systemMessage(input.system, tools);
-  if (system) messages.unshift(system);
-  return { messages, tools };
+  return planModclusterTurn(input).request;
 }
 
-export function turnFromModcluster(output: unknown, tools: readonly ModclusterTool[]): ClaudeTurn {
+export function interpretModclusterOutput(output: unknown, plan: Pick<ModclusterPlan, "offers" | "requireCall">): { invalid: boolean; turn: ClaudeTurn } {
   const read = readModclusterOutput(output);
-  const offered = new Map(tools.map((tool) => [tool.name, tool]));
-  const call = read.call;
-  if (call && call.name !== "use_computer" && offered.has(call.name)) {
-    const tool = offered.get(call.name);
+  const mapped = read.call ? mapCall(read.call, plan.offers) : null;
+  if (read.call && !mapped) return { invalid: true, turn: failureTurn() };
+  if (mapped) {
     return {
-      content: [
-        {
-          type: "tool_use",
-          id: `mc_${randomUUID()}`,
-          name: call.name,
-          input: tool ? declaredArguments(call.arguments, tool) : call.arguments,
-        },
-      ],
-      thinkingSummary: "",
+      invalid: false,
+      turn: {
+        content: [
+          {
+            type: "tool_use",
+            id: `mc_${randomUUID()}`,
+            name: mapped.name,
+            input: mapped.input,
+          },
+        ],
+        thinkingSummary: "",
+      },
     };
   }
-  const text = tidyReply(read.reply.replace(/<tool_call>[\s\S]*?<\/tool_call>/g, ""));
-  if (text) return { content: [{ type: "text", text }], thinkingSummary: "" };
-  if (call) {
-    return {
-      content: [{ type: "text", text: "I couldn't use that tool. Try a simpler request, or pick another model for images and the desktop." }],
-      thinkingSummary: "",
-    };
-  }
-  return { content: [{ type: "text", text: "The model returned an empty reply. Send the message again." }], thinkingSummary: "" };
+  const text = tidyReply(read.reply.replace(new RegExp(TOOL_CALL_PATTERN.source, "g"), ""));
+  if (isGarbage(text)) return { invalid: true, turn: failureTurn() };
+  if (plan.requireCall && !isClarifyingQuestion(text)) return { invalid: true, turn: failureTurn() };
+  if (text) return { invalid: false, turn: { content: [{ type: "text", text }], thinkingSummary: "" } };
+  if (plan.requireCall) return { invalid: true, turn: failureTurn() };
+  return { invalid: false, turn: { content: [{ type: "text", text: EMPTY_REPLY }], thinkingSummary: "" } };
 }
 
 export async function runHostedContentChat(
@@ -114,44 +163,313 @@ export async function completeModcluster(input: {
   env: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
 }): Promise<ClaudeTurn> {
-  const request = buildModclusterRequest(input);
-  const output = await runHostedContentChat(request, input.env, input.fetchImpl);
-  return turnFromModcluster(output, request.tools);
+  const plan = planModclusterTurn(input);
+  const output = await runHostedContentChat(plan.request, input.env, input.fetchImpl);
+  const first = interpretModclusterOutput(output, plan);
+  if (!first.invalid) return first.turn;
+  const retry = retryPlan(plan);
+  const again = await runHostedContentChat(retry.request, input.env, input.fetchImpl);
+  const second = interpretModclusterOutput(again, retry);
+  if (!second.invalid) return second.turn;
+  return failureTurn();
 }
 
-function systemMessage(system: string, tools: readonly ModclusterTool[]): ModclusterMessage | null {
-  if (!tools.length) {
-    const text = collapse(system).slice(0, TEXT_LIMIT);
-    return { role: "system", content: text || "You are a helpful assistant." };
+export function parseToolCall(text: string): ParsedCall | null {
+  const match = text.match(TOOL_CALL_PATTERN);
+  if (!match?.[1]) return null;
+  try {
+    const parsed = JSON.parse(match[1]) as { name?: unknown; arguments?: unknown };
+    if (typeof parsed.name !== "string" || !parsed.name.trim()) return null;
+    const args = argumentsOf(parsed.arguments);
+    if (!args) return null;
+    return { name: parsed.name.trim(), arguments: args };
+  } catch {
+    return null;
   }
-  const trained =
-    "You are a helpful assistant. You can use these tools when needed (JSON schemas): " +
-    JSON.stringify(tools) +
-    ' To use a tool, reply with only <tool_call>{"name":"<tool name>","arguments":{...}}</tool_call>. After the tool result arrives, answer in plain language. If no tool is needed, just answer.';
-  const tail = contextTail(system);
-  return { role: "system", content: tail ? `${trained}\n${tail}` : trained };
 }
 
-/**
- * The 191M model follows one simple tool much better than a menu of them.
- * Pick at most one tool the existing loop already offers. A plain chat gets none.
- */
-function focusTools(question: string, tools: readonly ModclusterTool[]): ModclusterTool[] {
-  const byName = new Map(tools.map((tool) => [tool.name, tool]));
-  const one = (...names: string[]) => {
-    for (const name of names) {
-      const tool = byName.get(name);
-      if (tool) return [tool];
-    }
-    return [];
+function retryPlan(plan: ModclusterPlan): ModclusterPlan {
+  const narrowed = plan.offers.length > 1;
+  const offers = narrowed ? plan.offers.slice(0, 1) : plan.offers;
+  return {
+    request: wireRequest(plan.conversation, offers, narrowed ? 0 : 0.2),
+    offers,
+    requireCall: offers.some((offer) => offer.mustCall),
+    conversation: plan.conversation,
   };
-  if (/\bhttps?:\/\//i.test(question)) return one("fetch_url", "web_search", "search_web");
-  if (/\b(weather|temperature|forecast|raining|rain|sunny|humid)\b/i.test(question)) return one("web_search", "search_web");
-  if (/\b(search|look up|find|latest|news|today|who won|who is|what happened|price of)\b/i.test(question)) return one("web_search", "search_web");
-  if (/\b(connect|gmail|slack|email|inbox|calendar|github|send|draft)\b/i.test(question)) return one("search_tools", "connect_app");
-  if (/\b(every day|every week|each morning|schedule|weekdays)\b/i.test(question)) return one("schedule_task");
-  if (/\b(remember|don't forget|do not forget)\b/i.test(question)) return one("remember", "recall");
-  return [];
+}
+
+function wireRequest(conversation: ModclusterMessage[], offers: readonly Offer[], temperature: number): ModclusterRequest {
+  const tools = offers.map((offer) => offer.tool);
+  const system = tools.length ? sysTools(tools) : SYS_PLAIN;
+  const request: ModclusterRequest = {
+    messages: [{ role: "system", content: system }, ...conversation],
+    max_tokens: MAX_TOKENS,
+    temperature,
+  };
+  if (tools.length) request.tools = tools;
+  return request;
+}
+
+/** Exact system line from chat_format.sys_tools. Compact JSON, no AgentDocker text. */
+function sysTools(tools: readonly ModclusterTool[]): string {
+  return `You are a helpful assistant. You can use these tools when needed (JSON schemas): ${JSON.stringify(tools)}${TOOL_CALL_INSTRUCTION}`;
+}
+
+function failureTurn(): ClaudeTurn {
+  return { content: [{ type: "text", text: MODCLUSTER_TOOL_FAILURE }], thinkingSummary: "" };
+}
+
+/** After search_tools names a Gmail read, offer that one action. The slug stays here, not in the prompt. */
+function followUpOffers(messages: AgenticMessage[], available: Set<string>): Offer[] {
+  if (!lastTurnIsToolResult(messages) || !available.has("execute_tools")) return [];
+  if (!/\b(gmail|e-?mail|inbox)\b/i.test(latestUserText(messages))) return [];
+  const slug = gmailReadSlug(latestToolResultText(messages));
+  if (!slug) return [];
+  return [
+    {
+      tool: {
+        name: "read_email",
+        description: "Read the user's Gmail with the connected action",
+        parameters: stringParam(["query"], { query: { type: "string" } }),
+      },
+      score: 10,
+      mustCall: false,
+      realName: "execute_tools",
+      toInput: (args) => ({
+        tools: [{ tool_slug: slug, arguments: { q: args.query } }],
+        thought: "Read the latest Gmail message",
+      }),
+    },
+  ];
+}
+
+function gmailReadSlug(text: string): string | null {
+  if (/"has_active_connection"\s*:\s*false/i.test(text)) return null;
+  const slugs = text.match(/\bGMAIL_[A-Z0-9_]+\b/g) ?? [];
+  return slugs.find((slug) => /FETCH|LIST|GET|SEARCH|READ/.test(slug) && !/SEND|DELETE|TRASH|REPLY|FORWARD|DRAFT/.test(slug)) ?? null;
+}
+
+function latestToolResultText(messages: AgenticMessage[]): string {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || message.role !== "user" || typeof message.content === "string") continue;
+    const block = message.content.find((item) => item.type === "tool_result");
+    if (!block || block.type !== "tool_result") continue;
+    return typeof block.content === "string" ? block.content : textFrom(block.content);
+  }
+  return "";
+}
+
+function selectOffers(question: string, available: Set<string>): Offer[] {
+  const ranked: Offer[] = [];
+  for (const spec of CATALOG) {
+    const score = spec.score(question);
+    if (score <= 0) continue;
+    const realName = spec.real.find((name) => available.has(name));
+    if (!realName) continue;
+    ranked.push({
+      tool: { name: spec.name, description: spec.description, parameters: spec.parameters },
+      score,
+      mustCall: spec.mustCall,
+      realName,
+      toInput: (args) => spec.toInput(args, realName),
+    });
+  }
+  ranked.sort((a, b) => b.score - a.score);
+  return ranked.slice(0, MAX_OFFERS);
+}
+
+type CatalogSpec = {
+  name: string;
+  description: string;
+  parameters: ModclusterTool["parameters"];
+  real: string[];
+  mustCall: boolean;
+  score: (text: string) => number;
+  toInput: (args: Record<string, string>, realName: string) => Record<string, unknown>;
+};
+
+const stringParam = (required: string[], properties: ModclusterTool["parameters"]["properties"]): ModclusterTool["parameters"] => ({
+  type: "object",
+  properties,
+  required,
+});
+
+const CATALOG: readonly CatalogSpec[] = [
+  {
+    name: "get_weather",
+    description: "Get current weather for a city",
+    parameters: stringParam(["city"], {
+      city: { type: "string" },
+      unit: { type: "string", enum: ["celsius", "fahrenheit"] },
+    }),
+    real: ["web_search", "search_web"],
+    mustCall: true,
+    score: (text) => (/\b(weather|temperature|forecast|raining|rain|sunny|humid)\b/i.test(text) ? 10 : 0),
+    toInput: (args) => ({
+      query: `current weather in ${args.city}${args.unit ? ` (${args.unit})` : ""}`,
+    }),
+  },
+  {
+    name: "get_latest_email",
+    description: "Get the user's latest Gmail message",
+    parameters: stringParam(["query"], { query: { type: "string" } }),
+    real: ["search_tools"],
+    mustCall: true,
+    score: (text) => (/\b(gmail|e-?mail|inbox)\b/i.test(text) ? 10 : 0),
+    toInput: (args) => ({ queries: [{ use_case: `Get the latest email in Gmail. ${args.query}`.trim() }] }),
+  },
+  {
+    name: "search_email",
+    description: "Search the user's Gmail messages",
+    parameters: stringParam(["query"], { query: { type: "string" } }),
+    real: ["search_tools"],
+    mustCall: true,
+    score: (text) => (/\b(gmail|e-?mail|inbox)\b/i.test(text) ? 7 : 0),
+    toInput: (args) => ({ queries: [{ use_case: `Search Gmail for ${args.query}` }] }),
+  },
+  {
+    name: "connect_app",
+    description: "Connect an app such as gmail or slack",
+    parameters: stringParam(["toolkit"], { toolkit: { type: "string" } }),
+    real: ["connect_app"],
+    mustCall: true,
+    score: (text) => (/\bconnect\b/i.test(text) ? 12 : 0),
+    toInput: (args) => ({ toolkit: args.toolkit.toLowerCase() }),
+  },
+  {
+    name: "search_app",
+    description: "Find actions in a connected app",
+    parameters: stringParam(["query"], { query: { type: "string" } }),
+    real: ["search_tools"],
+    mustCall: true,
+    score: (text) => (/\b(slack|calendar|github|notion|drive)\b/i.test(text) ? 8 : 0),
+    toInput: (args) => ({ queries: [{ use_case: args.query }] }),
+  },
+  {
+    name: "fetch_url",
+    description: "Read one public http or https page",
+    parameters: stringParam(["url"], { url: { type: "string" } }),
+    real: ["fetch_url"],
+    mustCall: true,
+    score: (text) => (/https?:\/\/\S+/i.test(text) ? 10 : 0),
+    toInput: (args) => ({ url: args.url }),
+  },
+  {
+    name: "schedule_task",
+    description: "Schedule a repeated task",
+    parameters: stringParam(["goal", "cadence", "time"], {
+      goal: { type: "string" },
+      cadence: { type: "string", enum: ["daily", "weekdays", "weekly"] },
+      time: { type: "string" },
+    }),
+    real: ["schedule_task"],
+    mustCall: true,
+    score: (text) => (/\b(every day|every week|each morning|weekdays|schedule)\b/i.test(text) ? 10 : 0),
+    toInput: (args) => ({ goal: args.goal, cadence: args.cadence, time: args.time }),
+  },
+  {
+    name: "remember",
+    description: "Save one fact about the user",
+    parameters: stringParam(["text"], { text: { type: "string" } }),
+    real: ["remember"],
+    mustCall: true,
+    score: (text) => (/\b(remember|do not forget|don't forget)\b/i.test(text) ? 10 : 0),
+    toInput: (args) => ({ text: args.text }),
+  },
+  {
+    name: "recall",
+    description: "Search saved facts",
+    parameters: stringParam(["query"], { query: { type: "string" } }),
+    real: ["recall"],
+    mustCall: true,
+    score: (text) => (/\b(recall|what did i say|what did i tell you)\b/i.test(text) ? 8 : 0),
+    toInput: (args) => ({ query: args.query }),
+  },
+  {
+    name: "search_web",
+    description: "Search the public web",
+    parameters: stringParam(["query"], { query: { type: "string" } }),
+    real: ["web_search", "search_web"],
+    mustCall: false,
+    score: (text) => {
+      if (/\b(search|look up|lookup|news)\b/i.test(text)) return 8;
+      if (/\b(who is|who was|what happened|price of)\b/i.test(text)) return 6;
+      if (/\b(weather|forecast|temperature)\b/i.test(text)) return 5;
+      return 0;
+    },
+    toInput: (args) => ({ query: args.query }),
+  },
+];
+
+function mapCall(call: ParsedCall, offers: readonly Offer[]): { name: string; input: Record<string, unknown> } | null {
+  const offer = offers.find((item) => item.tool.name === call.name);
+  if (!offer) return null;
+  const args = validateArguments(call.arguments, offer.tool);
+  if (!args) return null;
+  return { name: offer.realName, input: offer.toInput(args) };
+}
+
+function validateArguments(raw: Record<string, unknown>, tool: ModclusterTool): Record<string, string> | null {
+  const args: Record<string, string> = {};
+  for (const [key, spec] of Object.entries(tool.parameters.properties)) {
+    const value = raw[key];
+    if (value == null || value === "") {
+      if (tool.parameters.required.includes(key)) return null;
+      continue;
+    }
+    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") return null;
+    let text = String(value).trim();
+    if (!text) {
+      if (tool.parameters.required.includes(key)) return null;
+      continue;
+    }
+    if (spec.enum) {
+      const normalized = normalizeEnum(key, text, spec.enum);
+      if (!normalized) {
+        if (tool.parameters.required.includes(key)) return null;
+        continue;
+      }
+      text = normalized;
+    }
+    if (key === "time") {
+      const clock = parseClock(text);
+      if (!clock) return null;
+      text = clock;
+    }
+    if (key === "url" && !/^https?:\/\//i.test(text)) return null;
+    args[key] = text;
+  }
+  for (const key of tool.parameters.required) {
+    if (!args[key]) return null;
+  }
+  return args;
+}
+
+function normalizeEnum(key: string, value: string, choices: string[]): string | null {
+  const direct = choices.find((choice) => choice.toLowerCase() === value.toLowerCase());
+  if (direct) return direct;
+  if (key !== "cadence") return null;
+  const folded = value.toLowerCase();
+  if (/\b(every day|daily|each morning)\b/.test(folded)) return choices.includes("daily") ? "daily" : null;
+  if (/\bweekdays?\b/.test(folded)) return choices.includes("weekdays") ? "weekdays" : null;
+  if (/\b(every week|weekly)\b/.test(folded)) return choices.includes("weekly") ? "weekly" : null;
+  return null;
+}
+
+function parseClock(value: string): string | null {
+  const hm = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value.trim());
+  if (hm?.[1] && hm[2]) return `${hm[1].padStart(2, "0")}:${hm[2]}`;
+  const ampm = /^(\d{1,2})(?::([0-5]\d))?\s*(am|pm)$/i.exec(value.trim());
+  if (!ampm?.[1] || !ampm[3]) return null;
+  let hour = Number(ampm[1]);
+  const minute = ampm[2] ?? "00";
+  const suffix = ampm[3].toLowerCase();
+  if (hour > 12) return null;
+  if (hour === 12) hour = suffix === "am" ? 0 : 12;
+  else if (suffix === "pm") hour += 12;
+  return `${String(hour).padStart(2, "0")}:${minute}`;
 }
 
 function latestUserText(messages: AgenticMessage[]): string {
@@ -163,54 +481,15 @@ function latestUserText(messages: AgenticMessage[]): string {
       .filter((block): block is TextBlock => block.type === "text" && Boolean(block.text))
       .map((block) => block.text)
       .join("\n");
-    if (text.trim()) return text;
+    if (text.trim() && !message.content.some((block) => block.type === "tool_result")) return text;
   }
   return "";
 }
 
-/** Keep the newest tool result and the call that produced it. Older calls stay out of the prompt. */
-function keepLatestTool(messages: ModclusterMessage[]): ModclusterMessage[] {
-  let lastTool = -1;
-  for (let index = 0; index < messages.length; index += 1) {
-    if (messages[index]?.role === "tool") lastTool = index;
-  }
-  if (lastTool < 0) return messages.filter((message) => !message.tool_call);
-  return messages.filter((message, index) => {
-    if (message.role === "tool") return index === lastTool;
-    if (message.tool_call) return index === lastTool - 1;
-    return true;
-  });
-}
-
-function tidyReply(text: string): string {
-  const seen = new Set<string>();
-  const kept: string[] = [];
-  for (const line of text.split("\n")) {
-    const key = line.trim().toLowerCase();
-    if (key && seen.has(key)) break;
-    if (key) seen.add(key);
-    kept.push(line);
-  }
-  return kept.join("\n").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
-}
-
-function contextTail(system: string): string {
-  const marker = "Current todo list:";
-  const at = system.indexOf(marker);
-  if (at < 0) return "";
-  return collapse(system.slice(at)).slice(0, 500);
-}
-
-function toModclusterTool(schema: SchemaTool): ModclusterTool {
-  const parameters =
-    schema.input_schema && typeof schema.input_schema === "object" && !Array.isArray(schema.input_schema)
-      ? (schema.input_schema as Record<string, unknown>)
-      : { type: "object", properties: {} };
-  return {
-    name: schema.name,
-    description: collapse(schema.description || schema.name).slice(0, DESCRIPTION_LIMIT),
-    parameters,
-  };
+function lastTurnIsToolResult(messages: AgenticMessage[]): boolean {
+  const last = messages.at(-1);
+  if (!last || last.role !== "user" || typeof last.content === "string") return false;
+  return last.content.some((block) => block.type === "tool_result");
 }
 
 function toModclusterMessages(messages: AgenticMessage[]): ModclusterMessage[] {
@@ -222,13 +501,14 @@ function toModclusterMessages(messages: AgenticMessage[]): ModclusterMessage[] {
       continue;
     }
     if (message.role === "assistant") {
-      const text = clip(textFrom(message.content), TEXT_LIMIT);
-      const calls = message.content.filter((block) => block.type === "tool_use");
-      if (text && calls.length === 0) converted.push({ role: "assistant", content: text });
-      for (const block of calls) {
-        if (block.type !== "tool_use" || block.name === "use_computer") continue;
-        converted.push({ role: "assistant", tool_call: { name: block.name, arguments: block.input } });
+      const calls = message.content.filter((block) => block.type === "tool_use" && block.name !== "use_computer");
+      const call = calls[0];
+      if (call && call.type === "tool_use") {
+        converted.push({ role: "assistant", content: renderToolCall(call.name, call.input) });
+        continue;
       }
+      const text = clip(textFrom(message.content), TEXT_LIMIT);
+      if (text) converted.push({ role: "assistant", content: text });
       continue;
     }
     const texts: string[] = [];
@@ -245,6 +525,63 @@ function toModclusterMessages(messages: AgenticMessage[]): ModclusterMessage[] {
     if (text) converted.push({ role: "user", content: text });
   }
   return converted;
+}
+
+function renderToolCall(name: string, input: Record<string, unknown>): string {
+  const virtual = virtualCall(name, input);
+  return `<tool_call>${JSON.stringify({ name: virtual.name, arguments: virtual.arguments })}</tool_call>`;
+}
+
+/** Show the model the simple call it was trained to continue from, not the AgentDocker tool name. */
+function virtualCall(name: string, input: Record<string, unknown>): { name: string; arguments: Record<string, unknown> } {
+  if (name === "web_search" || name === "search_web") {
+    const query = String(input.query ?? "");
+    const weather = /^current weather in (.+?)(?: \((celsius|fahrenheit)\))?$/i.exec(query);
+    if (weather?.[1]) {
+      const arguments_: Record<string, unknown> = { city: weather[1] };
+      if (weather[2]) arguments_.unit = weather[2].toLowerCase();
+      return { name: "get_weather", arguments: arguments_ };
+    }
+    return { name: "search_web", arguments: { query } };
+  }
+  if (name === "execute_tools") {
+    const tools = Array.isArray(input.tools) ? input.tools : [];
+    const first = tools[0] as { tool_slug?: string; arguments?: { q?: unknown; query?: unknown } } | undefined;
+    const slug = String(first?.tool_slug ?? "");
+    if (/^GMAIL_/.test(slug) && /FETCH|LIST|GET|SEARCH|READ/.test(slug)) {
+      const query = first?.arguments?.q ?? first?.arguments?.query ?? "latest";
+      return { name: "read_email", arguments: { query: String(query) } };
+    }
+  }
+  if (name === "search_tools") {
+    const queries = Array.isArray(input.queries) ? input.queries : [];
+    const useCase = String((queries[0] as { use_case?: string } | undefined)?.use_case ?? input.use_case ?? "");
+    if (/^Get the latest email in Gmail\./i.test(useCase)) {
+      return { name: "get_latest_email", arguments: { query: useCase.replace(/^Get the latest email in Gmail\.\s*/i, "") || "latest" } };
+    }
+    if (/^Search Gmail for /i.test(useCase)) {
+      return { name: "search_email", arguments: { query: useCase.replace(/^Search Gmail for /i, "") } };
+    }
+    return { name: "search_app", arguments: { query: useCase || "latest" } };
+  }
+  const arguments_: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") arguments_[key] = value;
+  }
+  return { name, arguments: arguments_ };
+}
+
+function keepLatestTool(messages: ModclusterMessage[]): ModclusterMessage[] {
+  let lastTool = -1;
+  for (let index = 0; index < messages.length; index += 1) {
+    if (messages[index]?.role === "tool") lastTool = index;
+  }
+  if (lastTool < 0) return messages.filter((message) => !message.content.includes("<tool_call>"));
+  return messages.filter((message, index) => {
+    if (message.role === "tool") return index === lastTool;
+    if (message.content.includes("<tool_call>")) return index === lastTool - 1;
+    return true;
+  });
 }
 
 function windowMessages(messages: ModclusterMessage[]): ModclusterMessage[] {
@@ -272,30 +609,18 @@ function textFrom(blocks: ContentBlock[]): string {
     .join("\n");
 }
 
-function readModclusterOutput(output: unknown): { reply: string; call: { name: string; arguments: Record<string, unknown> } | null } {
+function readModclusterOutput(output: unknown): { reply: string; call: ParsedCall | null } {
   if (typeof output === "string") return { reply: output.trim(), call: parseToolCall(output) };
   if (!output || typeof output !== "object") return { reply: "", call: null };
   const record = output as Record<string, unknown>;
   const reply = firstString(record.reply, record.text, record.content);
+  const raw = typeof record.raw === "string" ? record.raw : "";
   const structured = toolCallField(record.tool_call);
-  return { reply, call: structured ?? (reply ? parseToolCall(reply) : null) };
+  const call = structured ?? (reply ? parseToolCall(reply) : null) ?? (raw ? parseToolCall(raw) : null);
+  return { reply: reply || raw, call };
 }
 
-export function parseToolCall(text: string): { name: string; arguments: Record<string, unknown> } | null {
-  const match = new RegExp(TOOL_CALL_PATTERN.source).exec(text);
-  if (!match?.[1]) return null;
-  try {
-    const parsed = JSON.parse(match[1]) as { name?: unknown; arguments?: unknown };
-    if (typeof parsed.name !== "string" || !parsed.name.trim()) return null;
-    const args = argumentsOf(parsed.arguments);
-    if (!args) return null;
-    return { name: parsed.name.trim(), arguments: args };
-  } catch {
-    return null;
-  }
-}
-
-function toolCallField(value: unknown): { name: string; arguments: Record<string, unknown> } | null {
+function toolCallField(value: unknown): ParsedCall | null {
   if (!value || typeof value !== "object") return null;
   const record = value as { name?: unknown; arguments?: unknown };
   if (typeof record.name !== "string" || !record.name.trim()) return null;
@@ -317,24 +642,25 @@ function argumentsOf(value: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function declaredArguments(args: Record<string, unknown>, tool: ModclusterTool): Record<string, unknown> {
-  const properties = tool.parameters.properties;
-  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return args;
-  const specs = properties as Record<string, unknown>;
-  const next: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(args)) {
-    if (key in specs) next[key] = normalizeEnum(specs[key], value);
-  }
-  return next;
+function isGarbage(text: string): boolean {
+  return /verified successfully/i.test(text) && /\berror\b/i.test(text);
 }
 
-/** The model often capitalises enum values ("Celsius"). Match the schema's spelling when it is the same word. */
-function normalizeEnum(spec: unknown, value: unknown): unknown {
-  if (typeof value !== "string" || !spec || typeof spec !== "object") return value;
-  const choices = (spec as { enum?: unknown }).enum;
-  if (!Array.isArray(choices)) return value;
-  const match = choices.find((choice) => typeof choice === "string" && choice.toLowerCase() === value.toLowerCase());
-  return typeof match === "string" ? match : value;
+function isClarifyingQuestion(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.endsWith("?") && trimmed.length <= 180 && !isGarbage(trimmed);
+}
+
+function tidyReply(text: string): string {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const line of text.split("\n")) {
+    const key = line.trim().toLowerCase();
+    if (key && seen.has(key)) break;
+    if (key) seen.add(key);
+    kept.push(line);
+  }
+  return kept.join("\n").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
 }
 
 function firstString(...values: unknown[]): string {
@@ -345,13 +671,9 @@ function firstString(...values: unknown[]): string {
 }
 
 function clip(text: string, max: number): string {
-  const collapsed = collapse(text);
+  const collapsed = text.replace(/[ \t]*\n[ \t]*/g, "\n").replace(/\n{2,}/g, "\n").trim();
   if (collapsed.length <= max) return collapsed;
   return `${collapsed.slice(0, max - 1)}…`;
-}
-
-function collapse(text: string): string {
-  return text.replace(/[ \t]*\n[ \t]*/g, "\n").replace(/\n{2,}/g, "\n").trim();
 }
 
 function withTimeout(base: typeof fetch, ms: number): typeof fetch {
