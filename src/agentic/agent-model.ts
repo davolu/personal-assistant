@@ -1,6 +1,7 @@
 import { generateText, jsonSchema, stepCountIs, tool, type ModelMessage } from "ai";
 import { usageFromUnknown } from "@/lib/credits";
 import type { ClaudeDriver, ClaudeTurn } from "./claude";
+import { completeModcluster } from "./modcluster";
 import { providerOptionsFor, resolveModel, type PublicModel } from "./models";
 import type { AgenticMessage, ContentBlock, ImageBlock, TextBlock, ToolResult, ToolUseBlock } from "./types";
 
@@ -26,6 +27,7 @@ export function createAgentDriver(opts?: {
   env?: Record<string, string | undefined>;
   generate?: GenerateFn;
   languageModel?: (model: PublicModel) => Promise<unknown> | unknown;
+  fetchImpl?: typeof fetch;
 }): ClaudeDriver {
   const env = opts?.env ?? process.env;
   const generate = opts?.generate ?? (generateText as unknown as GenerateFn);
@@ -34,6 +36,9 @@ export function createAgentDriver(opts?: {
       const resolved = resolveModel(modelId, env);
       if (!resolved.ok) throw new Error(resolved.error);
       const model = resolved.model;
+      if (model.provider === "modcluster") {
+        return completeModcluster({ system, messages, tools: tools as readonly SchemaTool[], env, fetchImpl: opts?.fetchImpl });
+      }
       const language = opts?.languageModel ? await opts.languageModel(model) : await languageModelFor(model);
       const aiTools = toAiTools(tools as readonly SchemaTool[]);
       const providerOptions = providerOptionsFor(model);

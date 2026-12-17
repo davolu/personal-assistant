@@ -18,6 +18,7 @@
  * Cache-write rates are the 5-minute ephemeral write (1.25x base input) where the provider publishes one.
  * computer-use-preview is omitted: OpenAI shut it down on 2026-07-23 and it is not on the current price table.
  * Google, xAI, Mistral, DeepSeek, Groq, and OpenRouter slugs are omitted on purpose.
+ * ModCluster content/chat is free. Leave it out of this table so a token call cannot be priced.
  */
 
 export type TokenRates = {

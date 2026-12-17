@@ -91,7 +91,7 @@ export async function freeTierEligible(user: { id: string; plan: string; emailVe
   return Boolean(google);
 }
 
-export async function admitRun(input: { userId: string; runId: string; kind: string; rate?: boolean }): Promise<
+export async function admitRun(input: { userId: string; runId: string; kind: string; rate?: boolean; waiveBalance?: boolean }): Promise<
   { ok: true; plan: string; balance: number } | { ok: false; message: string }
 > {
   const user = await ensureUserCredits(input.userId);
@@ -119,6 +119,7 @@ export async function admitRun(input: { userId: string; runId: string; kind: str
     maxConcurrent: limits.maxConcurrent,
     maxPerHour: limits.maxPerHour,
     rate: input.rate !== false,
+    waiveBalance: input.waiveBalance === true,
   });
   if (!decision.ok) {
     const message = decision.code === "verify" ? verifyEmailMessage(mailerConfigured()) : decision.message;

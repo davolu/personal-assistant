@@ -250,7 +250,8 @@ export function planKeyOf(value: string | null | undefined): PlanKey {
   return value && value in PLANS ? (value as PlanKey) : "free";
 }
 
-export function modelAllowed(input: { billable: boolean; tier: ModelTier; plan: string; id?: string }): { ok: true } | { ok: false; error: string } {
+export function modelAllowed(input: { billable: boolean; free?: boolean; tier: ModelTier; plan: string; id?: string }): { ok: true } | { ok: false; error: string } {
+  if (input.free) return { ok: true };
   if (!input.billable) return { ok: false, error: "That model is not available." };
   const plan = planKeyOf(input.plan);
   if (tierAllows(PLANS[plan].maxTier, input.tier)) return { ok: true };
@@ -357,11 +358,13 @@ export type AdmissionInput = {
   maxConcurrent: number;
   maxPerHour: number;
   rate: boolean;
+  /** A free model may start while the credit balance is empty. Paid tools still bill. */
+  waiveBalance?: boolean;
 };
 
 export function decideAdmission(input: AdmissionInput): { ok: true } | { ok: false; code: "credits" | "verify" | "concurrency" | "rate"; message: string } {
   if (!input.freeEligible) return { ok: false, code: "verify", message: verifyEmailMessage(false) };
-  if (input.balance <= 0) return { ok: false, code: "credits", message: creditsExhaustedMessage() };
+  if (input.balance <= 0 && !input.waiveBalance) return { ok: false, code: "credits", message: creditsExhaustedMessage() };
   if (input.activeRuns >= input.maxConcurrent) return { ok: false, code: "concurrency", message: concurrencyMessage(input.maxConcurrent) };
   if (input.rate && input.recentStarts >= input.maxPerHour) return { ok: false, code: "rate", message: rateLimitMessage() };
   return { ok: true };

@@ -4,7 +4,7 @@ import { Command } from "@langchain/langgraph";
 import { getSession } from "@/lib/session";
 import { screenInput } from "@/assistant/filters";
 import { chooseModel, modelFor } from "@/agentic/model-choice";
-import { listModels } from "@/agentic/models";
+import { isFreeModel, listModels } from "@/agentic/models";
 import { openMeteredRun } from "@/agentic/run-guard";
 import { getAgenticGraph, missingModelMessage, threadConfig } from "@/agentic/runtime";
 import { formatCredits, isLowBalance, planKeyOf } from "@/lib/credits";
@@ -90,7 +90,7 @@ export async function POST(req: Request) {
         });
       } else {
         const runId = `chat:${threadId}:${randomUUID()}`;
-        const opened = await openMeteredRun(session.user.id, runId, "chat", true);
+        const opened = await openMeteredRun(session.user.id, runId, "chat", true, isFreeModel(chosen.id));
         if (!opened.ok) return Response.json({ error: opened.message }, { status: 402 });
         await inngest.send({ name: "agentic/run.requested", data: { threadId, userId: session.user.id, text, runId } });
       }
@@ -124,7 +124,7 @@ export async function POST(req: Request) {
         }
       }
       const runId = `chat:${threadId}:${randomUUID()}`;
-      const opened = await openMeteredRun(session.user.id, runId, "chat", !body.resume && !resolving && !continuing);
+      const opened = await openMeteredRun(session.user.id, runId, "chat", !body.resume && !resolving && !continuing, isFreeModel(chosen.id));
       if (!opened.ok) {
         writeText(writer, opened.message);
         writer.write({ type: "finish-step" });

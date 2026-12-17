@@ -1,5 +1,6 @@
 import { computerSlicePending, followComputerSlices, readInterrupt, threadConfig } from "./graph";
 import { modelFor } from "./model-choice";
+import { isFreeModel } from "./models";
 import { ensureRunThread } from "./postgres";
 import { openMeteredRun } from "./run-guard";
 import { getAgenticGraph, missingModelMessage } from "./runtime";
@@ -26,7 +27,8 @@ export async function runDueChatSchedules(now = new Date()): Promise<{ claimed: 
 
 export async function executeScheduleRun(schedule: ScheduleRecord, runThreadId: string): Promise<ScheduleOutcome> {
   if (missingModelMessage()) return { status: "error", summary: "No model is configured yet, so this run did not start." };
-  const opened = await openMeteredRun(schedule.userId, runThreadId, "schedule", true);
+  const planned = await modelFor(schedule.userId, schedule.threadId);
+  const opened = await openMeteredRun(schedule.userId, runThreadId, "schedule", true, isFreeModel(planned));
   if (!opened.ok) return { status: "error", summary: opened.message.slice(0, 500) };
   try {
     const modelId = (await modelFor(schedule.userId, schedule.threadId, process.env, opened.plan)) ?? "";

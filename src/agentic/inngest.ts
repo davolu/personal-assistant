@@ -3,6 +3,7 @@ import { Inngest } from "inngest";
 import { Command } from "@langchain/langgraph";
 import { parkedHoldPause } from "./holds";
 import { modelFor } from "./model-choice";
+import { isFreeModel } from "./models";
 import { openMeteredRun } from "./run-guard";
 import { getAgenticGraph, threadConfig } from "./runtime";
 import { COMPUTER_STEP_BUDGET } from "./budgets";
@@ -37,7 +38,8 @@ export const agenticTurn = inngest.createFunction(
   async ({ event, step }) => {
     const data = event.data as RunEvent;
     const runId = data.runId || `inngest:${data.threadId}:${randomUUID()}`;
-    const opened = await openMeteredRun(data.userId, runId, "inngest", !data.runId);
+    const planned = await modelFor(data.userId, data.threadId);
+    const opened = await openMeteredRun(data.userId, runId, "inngest", !data.runId, isFreeModel(planned));
     if (!opened.ok) return { status: "error", answer: opened.message, pause: null };
     try {
     let view = await step.run("invoke", async () => {

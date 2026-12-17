@@ -278,6 +278,30 @@ test("long threads keep a window and 44px control to reveal earlier messages", (
   assert.match(html, /Line 3/);
 });
 
+test("the free ModCluster model explains that it cannot see images or use the desktop", () => {
+  const html = render({
+    computer: null,
+    models: [
+      {
+        id: "modcluster-rwkv-base",
+        provider: "modcluster",
+        label: "ModCluster RWKV Base (Free AI)",
+        model: "content/chat",
+        env: "MODCLUSTER_API_KEY",
+        available: true,
+        hint: "Free · fast · tool calling",
+        capabilities: { tools: true, thinking: false, computer: false, promptCache: false, vision: false },
+      },
+    ],
+    modelId: "modcluster-rwkv-base",
+    onModel: () => undefined,
+  });
+  assert.match(html, /data-model-note/);
+  assert.match(html, /does not see images or use the cloud desktop/);
+  const other = render({ computer: null, modelId: "claude-sonnet-5-5", models: [], onModel: () => undefined });
+  assert.equal(other.includes("data-model-note"), false);
+});
+
 test("models without a provider key are disabled with no key prompt", () => {
   const html = renderToStaticMarkup(
     createElement(ModelMenuList, {

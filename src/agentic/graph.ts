@@ -118,7 +118,7 @@ export interface EffectLedger {
 
 export type RunGuard = {
   /** Return a message to end the run before another model call. The transcript stays. */
-  beforeModel(): Promise<string | null>;
+  beforeModel(modelId?: string): Promise<string | null>;
   /** Charge the call that just finished. A message ends the run. */
   afterModel(modelId: string, usage: TokenUsage | undefined): Promise<string | null>;
 };
@@ -241,7 +241,7 @@ async function agentNode(state: AgenticState, deps: AgenticDeps) {
   }
   const limit = budgetReason(working, deps);
   if (limit) return { ...forceAsk(messages, working, limit, deps), ...pauseActiveClock(working, deps.now()), touchedAt: deps.now() };
-  const blocked = await deps.guard?.beforeModel();
+  const blocked = await deps.guard?.beforeModel(working.modelId);
   if (blocked) return stopForCredits(messages, working, blocked);
 
   const memory = await deps.memory.recall(working.userId, working.goal).catch(() => ({ facts: [], episodes: [] }));

@@ -36,6 +36,8 @@ test("token prices convert to credits at one cent each and round up", () => {
   const longFlagship = creditsForUsage("gpt-5.6", { inputTokens: 272_001, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0 });
   assert.ok(longFlagship && Math.abs(longFlagship.credits - 217.6008) < 0.001);
   assert.equal(creditsForUsage("computer-use-preview", { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 10 }), null);
+  assert.equal(creditsForUsage("content/chat", { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 10 }), null);
+  assert.equal(creditsForUsage("modcluster-rwkv-base", { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 10 }), null);
   assert.equal(creditsForUsage("gemini-2.5-flash", { inputTokens: 10, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 10 }), null);
 });
 
@@ -75,6 +77,9 @@ test("plan gates, desktop, and migration follow the credit allowances", () => {
   assert.equal(modelAllowed({ billable: false, tier: "premium", plan: "free", id: "claude-sonnet-5-5" }).ok, false);
   assert.equal(modelAllowed({ billable: true, tier: "premium", plan: "starter" }).ok, true);
   assert.equal(modelAllowed({ billable: false, tier: "cheap", plan: "scale" }).ok, false);
+  assert.equal(modelAllowed({ billable: false, free: true, tier: "cheap", plan: "free", id: "modcluster-rwkv-base" }).ok, true);
+  const freeStart = decideAdmission({ balance: 0, freeEligible: true, activeRuns: 0, recentStarts: 0, maxConcurrent: 2, maxPerHour: 30, rate: true, waiveBalance: true });
+  assert.equal(freeStart.ok, true);
   assert.equal(planAllowsDesktop("free"), false);
   assert.equal(planAllowsDesktop("pro"), true);
   assert.equal(migratedPlanCredits({ plan: "starter", runsQuota: 1000, runsUsed: 250 }), 825);
